@@ -134,6 +134,7 @@ class QueryNotifyPrint(QueryNotify):
         self.print_all = print_all
         self.print_found = print_found
         self.browse = browse
+        self.results_count = 0
 
 
     def start(self, message):
@@ -171,9 +172,8 @@ class QueryNotifyPrint(QueryNotify):
         Return Value:
         The number of results by the time we call the function.
         """
-        global globvar
-        globvar += 1
-        return globvar
+        self.results_count += 1
+        return self.results_count
 
     def update(self, result):
         """Notify Update.
@@ -261,7 +261,8 @@ class QueryNotifyPrint(QueryNotify):
         Return Value:
         Nothing.
         """
-        NumberOfResults = self.countResults() - 1
+        NumberOfResults = self.results_count
+        self.results_count = 0
 
         print(Style.BRIGHT + Fore.GREEN + "[" +
               Fore.YELLOW + "*" +

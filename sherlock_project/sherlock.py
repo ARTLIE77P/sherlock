@@ -19,9 +19,11 @@ except ImportError:
 import concurrent.futures
 import contextlib
 import csv
+import math
 import os
 import re
 import signal
+import threading
 import time
 from argparse import (
     ArgumentParser,
@@ -33,9 +35,10 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from json import loads as json_loads
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlparse, urlsplit
 
 import requests
+import urllib3
 from colorama import init
 from requests_futures.sessions import FuturesSession
 
@@ -285,10 +288,9 @@ class SherlockFuturesSession(FuturesSession):
         Return Value:
         Request object.
         """
-        # Record the start time for the request.
         if hooks is None:
             hooks = {}
-        start = monotonic()
+        total_elapsed = 0.0
 
         def response_time(resp, *args, **kwargs):
             """Response Time Hook.
@@ -301,7 +303,13 @@ class SherlockFuturesSession(FuturesSession):
             Return Value:
             Nothing.
             """
-            resp.elapsed = monotonic() - start
+            nonlocal total_elapsed
+            elapsed = getattr(resp, "elapsed", 0) or 0
+            if hasattr(elapsed, "total_seconds"):
+                total_elapsed += elapsed.total_seconds()
+            else:
+                total_elapsed += float(elapsed)
+            resp.elapsed = total_elapsed
 
 
         # Install hook to execute when response completes.
@@ -353,6 +361,9 @@ def get_response(request_future, error_type, social_network):
     except requests.exceptions.RequestException as err:
         error_context = "Unknown Error"
         exception_text = str(err)
+    except urllib3.exceptions.LocationParseError as err:
+        error_context = "Invalid URL"
+        exception_text = str(err)
     except UnicodeError as err:
         error_context = "Encoding Error"
         exception_text = str(err)
@@ -368,6 +379,31 @@ def interpolate_string(input_object, username):
     elif isinstance(input_object, list):
         return [interpolate_string(i, username) for i in input_object]
     return input_object
+
+
+def safe_result_filename(username: str) -> str:
+    """Reduce a username to a single, safe filename component."""
+    filename = username.replace("\\", "/").split("/")[-1].replace(":", "_")
+    if filename in ("", ".", "..") or "\x00" in filename:
+        raise ValueError(f"username {username!r} cannot be used to name a result file")
+    return filename
+
+
+def url_host_is_valid(url: str) -> bool:
+    """Return False when the URL host cannot be a valid DNS name."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        return False
+    if not host or "%" in host:
+        return False
+    if len(host) > 253:
+        return False
+    return all(0 < len(label) <= 63 for label in host.split("."))
+
+
+def merge_usernames(*groups):
+    return list(dict.fromkeys(name for group in groups for name in group))
 
 
 def check_for_parameter(username):
@@ -483,11 +519,22 @@ def sherlock(
             headers.update(net_info["headers"])
 
         # URL of user on site (if it exists)
-        url = interpolate_string(net_info["url"], username.replace(' ', '%20'))
+        encoded_username = quote(username, safe="")
+        url = interpolate_string(net_info["url"], encoded_username)
+        raw_url_probe = net_info.get("urlProbe")
+        if raw_url_probe is None:
+            url_probe = url
+        else:
+            url_probe = interpolate_string(raw_url_probe, encoded_username)
 
         # Don't make request if username is invalid for the site
         regex_check = net_info.get("regexCheck")
-        if regex_check and re.search(regex_check, username) is None:
+        if (
+            username == ""
+            or (regex_check and re.search(regex_check, username) is None)
+            or not url_host_is_valid(url)
+            or (raw_url_probe is not None and not url_host_is_valid(url_probe))
+        ):
             # No need to do the check at the site: this username is not allowed.
             result = QueryResult(username, social_network, url, QueryStatus.ILLEGAL)
             results_site["status"] = result
@@ -499,7 +546,6 @@ def sherlock(
 
         # URL of user on site (if it exists)
         results_site["url_user"] = url
-        url_probe = net_info.get("urlProbe")
         request_method = net_info.get("request_method")
         request_payload = net_info.get("request_payload")
         raw_error_type = net_info["errorType"]
@@ -509,7 +555,7 @@ def sherlock(
             if request_method not in ("GET", "HEAD", "POST", "PUT"):
                 raise RuntimeError(f"Unsupported request_method for {url}")
             method = request_method
-        elif "status_code" in error_type:
+        elif error_type == ["status_code"]:
             # In most cases when we are detecting by status code,
             # it is not necessary to get the entire body:  we can
             # detect fine with just the HEAD response.
@@ -522,14 +568,6 @@ def sherlock(
 
         if request_payload is not None:
             request_payload = interpolate_string(request_payload, username)
-
-        if url_probe is None:
-            # Probe URL is normal one seen by people out on the web.
-            url_probe = url
-        else:
-            # There is a special URL for probing existence separate
-            # from where the user profile normally can be found.
-            url_probe = interpolate_string(url_probe, username)
 
         # Site forwards request to a different URL if username not found.
         # Disallow the redirect so we can capture the http status from the
@@ -724,11 +762,21 @@ def timeout_check(value):
     NOTE:  Will raise an exception if the timeout in invalid.
     """
 
-    float_value = float(value)
-
-    if float_value <= 0:
+    try:
+        float_value = float(value)
+    except (TypeError, ValueError) as exc:
         raise ArgumentTypeError(
             f"Invalid timeout value: {value}. Timeout must be a positive number."
+        ) from exc
+
+    if not math.isfinite(float_value) or float_value <= 0:
+        raise ArgumentTypeError(
+            f"Invalid timeout value: {value}. Timeout must be a finite, positive number."
+        )
+    if float_value > threading.TIMEOUT_MAX:
+        raise ArgumentTypeError(
+            f"Invalid timeout value: {value}. Timeout must not exceed "
+            f"{int(threading.TIMEOUT_MAX)} seconds."
         )
 
     return float_value
@@ -753,7 +801,7 @@ def report_path(username, extension, output=None, folderoutput=None, prefix=""):
     """Resolve the output path for a username and report format."""
     if output:
         return output
-    filename = f"{prefix}{username}.{extension}"
+    filename = safe_result_filename(f"{prefix}{safe_result_filename(username)}.{extension}")
     if folderoutput:
         return os.path.join(folderoutput, filename)
     return filename
@@ -802,10 +850,10 @@ def write_csv_report(result_file, username, results, export_all=False):
             response_time_s = result["status"].query_time
             writer.writerow(
                 [
-                    username,
-                    site,
-                    result["url_main"],
-                    result["url_user"],
+                    spreadsheet_safe(username),
+                    spreadsheet_safe(site),
+                    spreadsheet_safe(result["url_main"]),
+                    spreadsheet_safe(result["url_user"]),
                     str(result["status"].status),
                     result["http_status"],
                     "" if response_time_s is None else response_time_s,
@@ -813,12 +861,38 @@ def write_csv_report(result_file, username, results, export_all=False):
             )
 
 
+XLSX_ILLEGAL_CHARACTERS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def xlsx_safe(value):
+    """Remove characters that are illegal in XLSX (XML 1.0) content."""
+    if isinstance(value, str):
+        return XLSX_ILLEGAL_CHARACTERS_RE.sub("", value)
+    return value
+
+
+def spreadsheet_safe(value):
+    """Neutralize spreadsheet formula injection for plain-text cells."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
+def xlsx_cell(value):
+    """Make a plain-text XLSX cell value legal XML and non-formula."""
+    return spreadsheet_safe(xlsx_safe(value))
+
+
 def excel_hyperlink(url):
     """Build a safe Excel HYPERLINK formula, or blank for an empty URL."""
     if not url:
         return ""
-    escaped = str(url).replace('"', '""').replace("\r", "").replace("\n", "")
+    escaped = xlsx_safe(str(url)).replace('"', '""').replace("\r", "").replace("\n", "")
     return f'=HYPERLINK("{escaped}")'
+
+
+def xlsx_hyperlink(url):
+    return excel_hyperlink(url)
 
 
 def write_xlsx_report(result_file, username, results, export_all=False):
@@ -828,8 +902,8 @@ def write_xlsx_report(result_file, username, results, export_all=False):
     response_times = [result["status"].query_time for _, result in rows]
     dataframe = pd.DataFrame(
         {
-            "username": [username] * len(rows),
-            "name": [site for site, _ in rows],
+            "username": [xlsx_cell(username)] * len(rows),
+            "name": [xlsx_cell(site) for site, _ in rows],
             "url_main": [excel_hyperlink(result["url_main"]) for _, result in rows],
             "url_user": [excel_hyperlink(result["url_user"]) for _, result in rows],
             "exists": [str(result["status"].status) for _, result in rows],
@@ -858,12 +932,35 @@ def redact_proxy_url(proxy_url):
     return netloc
 
 
-def handler(signal_received, frame):
-    """Exit gracefully without throwing errors
+def pull_request_manifest_url(status_code: int, payload) -> str:
+    """Return the raw manifest URL for a GitHub pull request API response."""
+    if status_code == 404:
+        raise LookupError(f"HTTP {status_code}")
+    if status_code != 200 or not isinstance(payload, dict):
+        message = payload.get("message") if isinstance(payload, dict) else None
+        if isinstance(message, str) and message != "":
+            raise RuntimeError(f"HTTP {status_code}: {message}")
+        raise RuntimeError(f"HTTP {status_code}")
+    try:
+        sha = payload["head"]["sha"]
+    except (KeyError, TypeError) as error:
+        raise RuntimeError(
+            f"HTTP {status_code}: response did not include a head SHA."
+        ) from error
+    if not isinstance(sha, str) or sha == "":
+        raise RuntimeError(f"HTTP {status_code}: response did not include a head SHA.")
+    return (
+        "https://raw.githubusercontent.com/sherlock-project/sherlock/"
+        f"{sha}/sherlock_project/resources/data.json"
+    )
 
-    Source: https://www.devdungeon.com/content/python-catch-sigint-ctrl-c
-    """
-    sys.exit(0)
+
+def handler(signal_received, frame):
+    """Exit immediately and quietly on Ctrl-C (SIGINT)."""
+    with contextlib.suppress(Exception):
+        sys.stdout.flush()
+        sys.stderr.flush()
+    os._exit(130)
 
 
 def main():
@@ -890,6 +987,7 @@ def main():
     parser.add_argument(
         "--folderoutput",
         "-fo",
+        "-f",
         dest="folderoutput",
         help="If using multiple usernames, the output of the results will be saved to this folder.",
     )
@@ -1039,6 +1137,12 @@ def main():
     )
 
     parser.add_argument(
+        "--filename-prefix",
+        dest="filename_prefix",
+        default="",
+        help="Add a prefix to the output file names.",
+    )
+    parser.add_argument(
         "--ignore-exclusions",
         action="store_true",
         dest="ignore_exclusions",
@@ -1092,15 +1196,45 @@ def main():
         print("You can only use one of the output methods.")
         sys.exit(1)
 
+    # Expand any {?} wildcards up front so all validation sees real usernames.
+    all_usernames = []
+    for username in args.username:
+        if check_for_parameter(username):
+            for name in multiple_usernames(username):
+                all_usernames.append(name)
+        else:
+            all_usernames.append(username)
+    all_usernames = merge_usernames(all_usernames)
+
     # Check validity for single username output.
-    if args.output is not None and len(args.username) != 1:
-        print("You can only use --output with a single username")
+    if args.output is not None and len(all_usernames) != 1:
+        print(
+            "You can only use --output with a single username "
+            "(a {?} wildcard expands to more than one)."
+        )
         sys.exit(1)
 
     # A single --output path cannot represent multiple formats without overwriting.
     if args.output is not None and sum((args.output_txt, args.csv, args.xlsx)) > 1:
         print("You can only use --output with a single output format.")
         sys.exit(1)
+
+    # Result files are named after the username unless --output names them directly.
+    if args.output is None and (args.output_txt or args.csv or args.xlsx):
+        filenames = {}
+        for username in all_usernames:
+            try:
+                filename = safe_result_filename(username)
+            except ValueError as error:
+                print(f"Error: {error}.")
+                sys.exit(1)
+            other = filenames.setdefault(os.path.normcase(filename), username)
+            if other != username:
+                print(
+                    f"Error: usernames {other!r} and {username!r} would both be "
+                    f"saved as '{filename}'. Search for them separately."
+                )
+                sys.exit(1)
 
     # Create object with all information about sites we are aware of.
     try:
@@ -1116,16 +1250,23 @@ def main():
                 if args.json_file.isnumeric():
                     pull_number = args.json_file
                     pull_url = f"https://api.github.com/repos/sherlock-project/sherlock/pulls/{pull_number}"
-                    pull_request_raw = requests.get(pull_url, timeout=10).text
-                    pull_request_json = json_loads(pull_request_raw)
-
-                    # Check if it's a valid pull request
-                    if "message" in pull_request_json:
+                    response = requests.get(pull_url, timeout=10)
+                    try:
+                        payload = json_loads(response.text)
+                    except ValueError:
+                        payload = None
+                    try:
+                        json_file_location = pull_request_manifest_url(
+                            response.status_code, payload
+                        )
+                    except LookupError:
                         print(f"ERROR: Pull request #{pull_number} not found.")
                         sys.exit(1)
-
-                    head_commit_sha = pull_request_json["head"]["sha"]
-                    json_file_location = f"https://raw.githubusercontent.com/sherlock-project/sherlock/{head_commit_sha}/sherlock_project/resources/data.json"
+                    except RuntimeError as error:
+                        print(
+                            f"ERROR: Could not load pull request #{pull_number}: {error}"
+                        )
+                        sys.exit(1)
 
             sites = SitesInformation(
                 data_file_path=json_file_location,
@@ -1177,13 +1318,7 @@ def main():
     )
 
     # Run report on all specified users.
-    all_usernames = []
-    for username in args.username:
-        if check_for_parameter(username):
-            for name in multiple_usernames(username):
-                all_usernames.append(name)
-        else:
-            all_usernames.append(username)
+    write_failed = False
     for username in all_usernames:
         results = sherlock(
             username,
@@ -1195,6 +1330,23 @@ def main():
             retries=args.retries,
             ordered=args.ordered,
         )
+
+        total_queries = sum(
+            1
+            for site in results
+            if results[site].get("status").status is not QueryStatus.ILLEGAL
+        )
+        failed_queries = sum(
+            1
+            for site in results
+            if results[site].get("status").status in (QueryStatus.UNKNOWN, QueryStatus.WAF)
+        )
+        if total_queries > 0 and failed_queries == total_queries and not args.print_all:
+            print(
+                f"Warning: all {total_queries} site queries failed (errors/timeouts) "
+                "- check network/proxy, or use --print-all for per-site details.",
+                file=sys.stderr,
+            )
 
         # --output without an explicit format keeps its historical meaning of
         # writing the text report to that file.
@@ -1214,14 +1366,24 @@ def main():
                 extension,
                 output=args.output,
                 folderoutput=args.folderoutput,
+                prefix=args.filename_prefix,
             )
-            parent = os.path.dirname(result_file)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            writer(result_file, username, results, export_all=args.export_all)
+            try:
+                parent = os.path.dirname(result_file)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                writer(result_file, username, results, export_all=args.export_all)
+            except OSError as error:
+                write_failed = True
+                print(
+                    f"Error: could not write {extension} report to '{result_file}': {error}",
+                    file=sys.stderr,
+                )
 
         print()
     query_notify.finish()
+    if write_failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

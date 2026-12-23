@@ -432,15 +432,24 @@ def test_remote_manifest_failure_falls_back_to_bundled_data(monkeypatch, capsys)
         raise requests.exceptions.ConnectionError("offline")
 
     monkeypatch.setattr(sites_module.requests, "get", fail)
-    sites = sites_module.SitesInformation(
-        data_file_path="https://example.invalid/data.json",
-        honor_exclusions=False,
-    )
+    sites = sites_module.SitesInformation(honor_exclusions=False)
     output = capsys.readouterr().out
 
     assert "Warning" in output
     assert "Falling back" in output
     assert "GitHub" in {site.name for site in sites}
+
+
+def test_explicit_remote_manifest_failure_does_not_fall_back(monkeypatch):
+    def fail(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setattr(sites_module.requests, "get", fail)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        sites_module.SitesInformation(
+            data_file_path="https://example.invalid/data.json",
+            honor_exclusions=False,
+        )
 
 
 def test_pandas_is_not_imported_with_sherlock_module():

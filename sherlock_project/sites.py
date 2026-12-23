@@ -5,6 +5,7 @@ This is the raw data that will be used to search for usernames.
 """
 import json
 import os
+import re
 import secrets
 
 import requests
@@ -13,6 +14,87 @@ MANIFEST_URL = "https://data.sherlockproject.xyz"
 EXCLUSIONS_URL = "https://raw.githubusercontent.com/sherlock-project/sherlock/refs/heads/exclusions/false_positive_exclusions.txt"
 MANIFEST_TIMEOUT = 10
 PACKAGED_DATA_PATH = os.path.join(os.path.dirname(__file__), "resources", "data.json")
+BUNDLED_MANIFEST_PATH = PACKAGED_DATA_PATH
+SUPPORTED_ERROR_TYPES = {"message", "response_url", "status_code"}
+SUPPORTED_REQUEST_METHODS = {"GET", "HEAD", "POST", "PUT"}
+
+
+def _entry_problem(entry) -> str | None:
+    """Return why this version cannot use a manifest entry, or None if it can."""
+    if not isinstance(entry, dict):
+        return "not a JSON object"
+
+    for field in ("url", "urlMain", "username_claimed"):
+        if not isinstance(entry.get(field), str):
+            return f"missing or invalid {field}"
+
+    error_types = entry.get("errorType")
+    if isinstance(error_types, str):
+        error_types = [error_types]
+    if not isinstance(error_types, list) or not error_types:
+        return "missing or invalid errorType"
+    for error_type in error_types:
+        if not isinstance(error_type, str) or error_type not in SUPPORTED_ERROR_TYPES:
+            return f"unknown errorType {error_type!r}"
+
+    error_msg = entry.get("errorMsg")
+    if "message" in error_types and not (
+        isinstance(error_msg, str)
+        or (
+            isinstance(error_msg, list)
+            and error_msg
+            and all(isinstance(message, str) for message in error_msg)
+        )
+    ):
+        return "missing or invalid errorMsg"
+
+    error_code = entry.get("errorCode")
+    if error_code is not None and not (
+        isinstance(error_code, int)
+        or (isinstance(error_code, list) and all(isinstance(c, int) for c in error_code))
+    ):
+        return "invalid errorCode"
+
+    method = entry.get("request_method")
+    if method is not None and (
+        not isinstance(method, str) or method not in SUPPORTED_REQUEST_METHODS
+    ):
+        return f"unknown request_method {method!r}"
+
+    if not isinstance(entry.get("urlProbe", ""), str):
+        return "invalid urlProbe"
+    if not isinstance(entry.get("headers", {}), dict):
+        return "invalid headers"
+
+    try:
+        re.compile(entry.get("regexCheck", ""))
+    except (re.error, TypeError):
+        return "invalid regexCheck"
+
+    return None
+
+
+def _drop_unusable_entries(site_data):
+    """Drop entries that this version of Sherlock cannot use."""
+    problems = {
+        name: problem
+        for name, entry in site_data.items()
+        if name != "$schema" and (problem := _entry_problem(entry)) is not None
+    }
+    if problems:
+        shown = ", ".join(
+            f"{name} ({problem})" for name, problem in list(problems.items())[:5]
+        )
+        if len(problems) > 5:
+            shown += f" and {len(problems) - 5} more"
+        print(
+            f"Warning: Skipping {len(problems)} site(s) this version of Sherlock cannot check: "
+            f"{shown}. Updating Sherlock may help."
+        )
+    usable = {name: entry for name, entry in site_data.items() if name not in problems}
+    if problems and not usable.keys() - {"$schema"}:
+        raise ValueError("The site list has no entries this version of Sherlock can use.")
+    return usable
 
 class SiteInformation:
     def __init__(self, name, url_home, url_username_format, username_claimed,
@@ -82,7 +164,7 @@ class SitesInformation:
             self,
             data_file_path: str|None = None,
             honor_exclusions: bool = True,
-            do_not_exclude: list[str] = [],
+            do_not_exclude: list[str] | None = None,
         ):
         """Create Sites Information Object.
 
@@ -117,13 +199,17 @@ class SitesInformation:
         Nothing.
         """
 
-        if not data_file_path:
+        if do_not_exclude is None:
+            do_not_exclude = []
+
+        using_default_manifest = not data_file_path
+        if using_default_manifest:
             # The default data file is the live data.json which is in the GitHub repo. The reason why we are using
             # this instead of the local one is so that the user has the most up-to-date data. This prevents
             # users from creating issue about false positives which has already been fixed or having outdated data
             data_file_path = MANIFEST_URL
 
-        if data_file_path.lower().startswith("http"):
+        if data_file_path.lower().startswith(("http://", "https://")):
             # Reference is to a URL.
             try:
                 response = requests.get(url=data_file_path, timeout=MANIFEST_TIMEOUT)
@@ -138,7 +224,11 @@ class SitesInformation:
                     raise ValueError(
                         f"Problem parsing json contents at '{data_file_path}':  {error}."
                     )
-            except Exception as error:  # noqa: BLE001 - fall back on any remote failure
+                if isinstance(site_data, dict):
+                    site_data = _drop_unusable_entries(site_data)
+            except Exception as error:
+                if not using_default_manifest:
+                    raise
                 print(
                     f"Warning: Failed to load remote site list from '{data_file_path}': {error}. "
                     f"Falling back to bundled site list '{PACKAGED_DATA_PATH}'."
@@ -167,6 +257,11 @@ class SitesInformation:
                                         f"data file '{data_file_path}'."
                                         )
 
+        if not isinstance(site_data, dict):
+            raise ValueError(  # noqa: TRY004
+                f"Problem parsing json contents at '{data_file_path}': expected a JSON object."
+            )
+
         site_data.pop('$schema', None)
 
         if honor_exclusions:
@@ -177,14 +272,15 @@ class SitesInformation:
                     exclusions = [exclusion.strip() for exclusion in exclusions]
 
                     for site in do_not_exclude:
-                        if site in exclusions:
-                            exclusions.remove(site)
+                        for exclusion in list(exclusions):
+                            if exclusion.casefold() == site.casefold():
+                                exclusions.remove(exclusion)
 
                     for exclusion in exclusions:
-                        try:
-                            site_data.pop(exclusion, None)
-                        except KeyError:
-                            pass
+                        site_data.pop(exclusion, None)
+                else:
+                    print("Warning: Could not load exclusions, continuing without them.")
+                    honor_exclusions = False
 
             except Exception:
                 # If there was any problem loading the exclusions, just continue without them
@@ -214,7 +310,7 @@ class SitesInformation:
                 print(f"Encountered TypeError parsing json contents for target '{site_name}' at {data_file_path}\nSkipping target.\n")
 
 
-    def remove_nsfw_sites(self, do_not_remove: list = []):
+    def remove_nsfw_sites(self, do_not_remove: list | None = None):
         """
         Remove NSFW sites from the sites, if isNSFW flag is true for site
 
@@ -225,6 +321,8 @@ class SitesInformation:
         None
         """
         sites = {}
+        if do_not_remove is None:
+            do_not_remove = []
         do_not_remove = [site.casefold() for site in do_not_remove]
         for site in self.sites:
             if self.sites[site].is_nsfw and site.casefold() not in do_not_remove:
