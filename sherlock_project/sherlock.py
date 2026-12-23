@@ -59,6 +59,8 @@ MAX_RESPONSE_TEXT_BYTES = 64 * 1024
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_RETRIES = 2
 DEFAULT_MAX_WORKERS = 20
+DEFAULT_PER_HOST_JOBS = 4
+DEFAULT_PER_HOST_RATE = 10.0
 RETRY_BACKOFF_BASE = 0.25
 MAX_RETRY_BACKOFF = 5.0
 MAX_RETRY_AFTER = 10.0
@@ -84,6 +86,73 @@ def normalize_error_types(error_type) -> set[str]:
     if isinstance(error_type, str):
         return {error_type}
     return set(error_type)
+
+
+def resolve_max_workers(site_count: int, jobs: int | None = None) -> int:
+    """Resolve the overall worker count from --jobs and the number of sites."""
+    worker_limit = DEFAULT_MAX_WORKERS if jobs is None else max(1, int(jobs))
+    return min(worker_limit, max(1, site_count))
+
+
+def site_host(url: str) -> str:
+    """Return a normalized host key for per-domain scheduling."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        host = None
+    return (host or "__unknown__").lower()
+
+
+class HostLimiter:
+    """Per-host concurrency and token-bucket rate limiter."""
+
+    def __init__(
+        self,
+        max_concurrency: int = DEFAULT_PER_HOST_JOBS,
+        rate: float = DEFAULT_PER_HOST_RATE,
+    ):
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.rate = float(rate)
+        self.burst = float(self.max_concurrency)
+        self.active = {}
+        self.tokens = {}
+        self.updated = {}
+
+    def _refill(self, host: str, now: float) -> float:
+        if self.rate <= 0:
+            tokens = self.burst
+        else:
+            tokens = min(
+                self.burst,
+                self.tokens.get(host, self.burst)
+                + max(0.0, now - self.updated.get(host, now)) * self.rate,
+            )
+        self.tokens[host] = tokens
+        self.updated[host] = now
+        return tokens
+
+    def try_acquire(self, host: str, now: float | None = None) -> bool:
+        now = monotonic() if now is None else now
+        if self.active.get(host, 0) >= self.max_concurrency:
+            return False
+        tokens = self._refill(host, now)
+        if tokens < 1.0:
+            return False
+        self.tokens[host] = tokens - 1.0
+        self.active[host] = self.active.get(host, 0) + 1
+        return True
+
+    def release(self, host: str) -> None:
+        self.active[host] = max(0, self.active.get(host, 1) - 1)
+
+    def time_until_available(self, host: str, now: float | None = None) -> float:
+        now = monotonic() if now is None else now
+        if self.active.get(host, 0) >= self.max_concurrency:
+            return float("inf")
+        tokens = self._refill(host, now)
+        if tokens >= 1.0 or self.rate <= 0:
+            return 0.0
+        return (1.0 - tokens) / self.rate
 
 
 def parse_retry_after(value) -> float | None:
@@ -449,6 +518,9 @@ def sherlock(
     retries: int = DEFAULT_RETRIES,
     ordered: bool = False,
     jobs: int | None = None,
+    per_host_jobs: int = DEFAULT_PER_HOST_JOBS,
+    per_host_rate: float = DEFAULT_PER_HOST_RATE,
+    futures_session: SherlockFuturesSession | None = None,
 ) -> dict[str, dict[str, str | QueryResult]]:
     """Run Sherlock Analysis.
 
@@ -470,6 +542,10 @@ def sherlock(
                               instead of completion order. Default is False.
     jobs                   -- Maximum number of concurrent site requests.
                               Default is 20 (or the number of sites if smaller).
+    per_host_jobs          -- Maximum concurrent requests to one host.
+    per_host_rate          -- Maximum per-host request rate (requests/second).
+    futures_session        -- Optional shared SherlockFuturesSession. When
+                              provided, the caller owns closing it.
 
     Return Value:
     Dictionary containing results from report. Key of dictionary is the name
@@ -488,17 +564,27 @@ def sherlock(
     # Notify caller that we are starting the query.
     query_notify.start(username)
 
-    # Normal requests
-    underlying_session = requests.session()
+    # Normal requests; reuse the caller-owned session when provided.
+    owns_sessions = futures_session is None
+    owns_underlying = False
+    if owns_sessions:
+        underlying_session = requests.session()
+        max_workers = resolve_max_workers(len(site_data), jobs)
+        try:
+            futures_session = SherlockFuturesSession(
+                max_workers=max_workers, session=underlying_session
+            )
+        except Exception:
+            underlying_session.close()
+            raise
+    else:
+        underlying_session = getattr(futures_session, "session", None)
+        if underlying_session is None:
+            underlying_session = requests.session()
+            futures_session.session = underlying_session
+            owns_underlying = True
 
-    # Limit number of workers unless explicitly overridden with --jobs.
-    worker_limit = DEFAULT_MAX_WORKERS if jobs is None else max(1, int(jobs))
-    max_workers = min(worker_limit, max(1, len(site_data)))
-
-    # Create multi-threaded session for all requests.
-    session = SherlockFuturesSession(
-        max_workers=max_workers, session=underlying_session
-    )
+    session = futures_session
 
     # Results from analysis of all sites, inserted in the original site order.
     results_total = {}
@@ -609,6 +695,7 @@ def sherlock(
                 "error_type": error_types,
                 "error_url": error_url,
                 "request_payload": request_payload,
+                "host": site_host(url_probe),
             }
         )
         tasks.append(entry)
@@ -740,45 +827,81 @@ def sherlock(
             if entry["result"] is not None:
                 notify_entry(entry)
 
-    # Submit requests in a bounded sliding window so only a limited number of
-    # requests are in flight at once. Consume results as they complete.
+    # Submit requests in a bounded sliding window with per-host concurrency
+    # and rate limits. Consume results as they complete.
+    inflight_limit = resolve_max_workers(len(site_data), jobs)
+    limiter = HostLimiter(per_host_jobs, per_host_rate)
     pending = {}
-    inflight_limit = max_workers
-    task_iter = iter(tasks)
+    queued = list(tasks)
 
     def submit_more():
-        while len(pending) < inflight_limit:
-            try:
-                entry = next(task_iter)
-            except StopIteration:
+        while len(pending) < inflight_limit and queued:
+            now = monotonic()
+            chosen_index = None
+            for index, entry in enumerate(queued):
+                if limiter.try_acquire(entry["host"], now):
+                    chosen_index = index
+                    break
+            if chosen_index is None:
                 return
-            future = session.executor.submit(
-                perform_probe,
-                underlying_session.request,
-                entry["method"],
-                entry["url_probe"],
-                headers=entry["headers"],
-                proxies=entry["proxies"],
-                allow_redirects=entry["allow_redirects"],
-                timeout=timeout,
-                json_payload=entry["request_payload"],
-                retries=retries,
-            )
+            entry = queued.pop(chosen_index)
+            try:
+                future = session.executor.submit(
+                    perform_probe,
+                    underlying_session.request,
+                    entry["method"],
+                    entry["url_probe"],
+                    headers=entry["headers"],
+                    proxies=entry["proxies"],
+                    allow_redirects=entry["allow_redirects"],
+                    timeout=timeout,
+                    json_payload=entry["request_payload"],
+                    retries=retries,
+                )
+            except Exception:
+                limiter.release(entry["host"])
+                raise
             pending[future] = entry
 
+    def next_scheduler_timeout():
+        if not queued or len(pending) >= inflight_limit:
+            return None
+        now = monotonic()
+        waits = []
+        for entry in queued:
+            host = entry["host"]
+            if limiter.active.get(host, 0) < limiter.max_concurrency:
+                wait = limiter.time_until_available(host, now)
+                if wait != float("inf"):
+                    waits.append(wait)
+        if not waits:
+            return None
+        return max(0.0, min(waits))
+
     try:
-        submit_more()
-        while pending:
+        while pending or queued:
+            submit_more()
+            if not pending:
+                timeout = next_scheduler_timeout()
+                time.sleep(min(timeout, 0.05) if timeout else 0.01)
+                continue
+            timeout = next_scheduler_timeout()
             done, _ = concurrent.futures.wait(
-                pending, return_when=concurrent.futures.FIRST_COMPLETED
+                pending,
+                timeout=timeout,
+                return_when=concurrent.futures.FIRST_COMPLETED,
             )
             for future in done:
                 entry = pending.pop(future)
+                limiter.release(entry["host"])
                 finish_entry(entry, future)
                 submit_more()
     finally:
-        session.close()
-        underlying_session.close()
+        if owns_sessions:
+            session.close()
+            underlying_session.close()
+        elif owns_underlying:
+            underlying_session.close()
 
     return results_total
 
@@ -1218,6 +1341,13 @@ def main():
         default=True,
         help="Disable the startup check for newer Sherlock releases.",
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        dest="no_cache",
+        default=False,
+        help="Ignore any cached remote site list and force a fresh download.",
+    )
 
     args = parser.parse_args()
 
@@ -1332,6 +1462,7 @@ def main():
                 data_file_path=json_file_location,
                 honor_exclusions=not args.ignore_exclusions,
                 do_not_exclude=args.site_list,
+                no_cache=args.no_cache,
             )
     except Exception as error:
         print(f"ERROR:  {error}")
@@ -1377,71 +1508,85 @@ def main():
         browse=args.browse,
     )
 
-    # Run report on all specified users.
+    # Run report on all specified users with a shared session.
     write_failed = False
-    for username in all_usernames:
-        results = sherlock(
-            username,
-            site_data,
-            query_notify,
-            dump_response=args.dump_response,
-            proxy=args.proxy,
-            timeout=args.timeout,
-            retries=args.retries,
-            ordered=args.ordered,
-            jobs=args.jobs,
+    underlying_session = requests.session()
+    try:
+        futures_session = SherlockFuturesSession(
+            max_workers=resolve_max_workers(len(site_data), args.jobs),
+            session=underlying_session,
         )
-
-        total_queries = sum(
-            1
-            for site in results
-            if results[site].get("status").status is not QueryStatus.ILLEGAL
-        )
-        failed_queries = sum(
-            1
-            for site in results
-            if results[site].get("status").status in (QueryStatus.UNKNOWN, QueryStatus.WAF)
-        )
-        if total_queries > 0 and failed_queries == total_queries and not args.print_all:
-            print(
-                f"Warning: all {total_queries} site queries failed (errors/timeouts) "
-                "- check network/proxy, or use --print-all for per-site details.",
-                file=sys.stderr,
-            )
-
-        # --output without an explicit format keeps its historical meaning of
-        # writing the text report to that file.
-        write_txt = args.output_txt or (
-            args.output is not None and not args.csv and not args.xlsx
-        )
-        reports = (
-            ("txt", write_txt, write_txt_report),
-            ("csv", args.csv, write_csv_report),
-            ("xlsx", args.xlsx, write_xlsx_report),
-        )
-        for extension, enabled, writer in reports:
-            if not enabled:
-                continue
-            result_file = report_path(
+    except Exception:
+        underlying_session.close()
+        raise
+    try:
+        for username in all_usernames:
+            results = sherlock(
                 username,
-                extension,
-                output=args.output,
-                folderoutput=args.folderoutput,
-                prefix=args.filename_prefix,
+                site_data,
+                query_notify,
+                dump_response=args.dump_response,
+                proxy=args.proxy,
+                timeout=args.timeout,
+                retries=args.retries,
+                ordered=args.ordered,
+                jobs=args.jobs,
+                futures_session=futures_session,
             )
-            try:
-                parent = os.path.dirname(result_file)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                writer(result_file, username, results, export_all=args.export_all)
-            except OSError as error:
-                write_failed = True
+
+            total_queries = sum(
+                1
+                for site in results
+                if results[site].get("status").status is not QueryStatus.ILLEGAL
+            )
+            failed_queries = sum(
+                1
+                for site in results
+                if results[site].get("status").status in (QueryStatus.UNKNOWN, QueryStatus.WAF)
+            )
+            if total_queries > 0 and failed_queries == total_queries and not args.print_all:
                 print(
-                    f"Error: could not write {extension} report to '{result_file}': {error}",
+                    f"Warning: all {total_queries} site queries failed (errors/timeouts) "
+                    "- check network/proxy, or use --print-all for per-site details.",
                     file=sys.stderr,
                 )
 
-        print()
+            # --output without an explicit format keeps its historical meaning of
+            # writing the text report to that file.
+            write_txt = args.output_txt or (
+                args.output is not None and not args.csv and not args.xlsx
+            )
+            reports = (
+                ("txt", write_txt, write_txt_report),
+                ("csv", args.csv, write_csv_report),
+                ("xlsx", args.xlsx, write_xlsx_report),
+            )
+            for extension, enabled, writer in reports:
+                if not enabled:
+                    continue
+                result_file = report_path(
+                    username,
+                    extension,
+                    output=args.output,
+                    folderoutput=args.folderoutput,
+                    prefix=args.filename_prefix,
+                )
+                try:
+                    parent = os.path.dirname(result_file)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    writer(result_file, username, results, export_all=args.export_all)
+                except OSError as error:
+                    write_failed = True
+                    print(
+                        f"Error: could not write {extension} report to '{result_file}': {error}",
+                        file=sys.stderr,
+                    )
+
+            print()
+    finally:
+        futures_session.close()
+        underlying_session.close()
     query_notify.finish()
     if write_failed:
         sys.exit(1)

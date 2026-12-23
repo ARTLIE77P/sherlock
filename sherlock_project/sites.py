@@ -3,20 +3,165 @@
 This module supports storing information about websites.
 This is the raw data that will be used to search for usernames.
 """
+import contextlib
+import hashlib
 import json
 import os
 import re
 import secrets
+import time
 
 import requests
 
 MANIFEST_URL = "https://data.sherlockproject.xyz"
 EXCLUSIONS_URL = "https://raw.githubusercontent.com/sherlock-project/sherlock/refs/heads/exclusions/false_positive_exclusions.txt"
 MANIFEST_TIMEOUT = 10
+CACHE_TTL_SECONDS = 24 * 60 * 60
+CACHE_DIR_ENV = "SHERLOCK_CACHE_DIR"
 PACKAGED_DATA_PATH = os.path.join(os.path.dirname(__file__), "resources", "data.json")
 BUNDLED_MANIFEST_PATH = PACKAGED_DATA_PATH
 SUPPORTED_ERROR_TYPES = {"message", "response_url", "status_code"}
 SUPPORTED_REQUEST_METHODS = {"GET", "HEAD", "POST", "PUT"}
+
+
+def _manifest_cache_dir():
+    return os.environ.get(CACHE_DIR_ENV) or os.path.join(
+        os.path.expanduser("~"), ".cache", "sherlock"
+    )
+
+
+def _manifest_cache_path(url):
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    return os.path.join(_manifest_cache_dir(), f"manifest-{digest}.json")
+
+
+def _format_cache_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h{(seconds % 3600) // 60}m"
+    return f"{seconds // 86400}d{(seconds % 86400) // 3600}h"
+
+
+def _read_manifest_cache(url):
+    path = _manifest_cache_path(url)
+    try:
+        with open(path, encoding="utf-8") as cache_file:
+            entry = json.load(cache_file)
+        data = entry.get("data")
+        fetched_at = float(entry.get("fetched_at"))
+        if not isinstance(data, dict):
+            return None
+        etag = entry.get("etag")
+        if not isinstance(etag, str):
+            etag = None
+        return {
+            "path": path,
+            "data": data,
+            "etag": etag,
+            "fetched_at": fetched_at,
+            "age": max(0.0, time.time() - fetched_at),
+        }
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _write_manifest_cache(url, data, etag):
+    path = _manifest_cache_path(url)
+    tmp_path = f"{path}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as cache_file:
+            json.dump(
+                {
+                    "url": url,
+                    "etag": etag,
+                    "fetched_at": time.time(),
+                    "data": data,
+                },
+                cache_file,
+            )
+        os.replace(tmp_path, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+
+
+def _fetch_remote_manifest(url, *, use_cache=True, cache_ttl=CACHE_TTL_SECONDS):
+    cached = _read_manifest_cache(url) if use_cache else None
+    if cached is not None and cached["age"] <= cache_ttl:
+        print(
+            f"Using cached site list for '{url}' "
+            f"(cache age: {_format_cache_age(cached['age'])})."
+        )
+        return cached["data"]
+
+    headers = {}
+    if cached is not None and cached["etag"]:
+        headers["If-None-Match"] = cached["etag"]
+
+    try:
+        if headers:
+            response = requests.get(
+                url=url, timeout=MANIFEST_TIMEOUT, headers=headers
+            )
+        else:
+            response = requests.get(url=url, timeout=MANIFEST_TIMEOUT)
+    except Exception as error:
+        if cached is not None:
+            print(
+                f"Warning: Failed to refresh remote site list from '{url}': {error}. "
+                f"Using cached site list (cache age: {_format_cache_age(cached['age'])})."
+            )
+            return cached["data"]
+        raise
+
+    status_code = getattr(response, "status_code", None)
+    if status_code == 304:
+        if cached is None:
+            raise FileNotFoundError(
+                f"Bad response while accessing data file URL '{url}': HTTP 304 without cache."
+            )
+        if use_cache:
+            _write_manifest_cache(url, cached["data"], cached["etag"])
+        print(
+            f"Remote site list not modified; using cached copy "
+            f"(cache age: {_format_cache_age(cached['age'])})."
+        )
+        return cached["data"]
+
+    if status_code != 200:
+        if cached is not None:
+            print(
+                f"Warning: Remote site list returned HTTP {status_code}; "
+                f"using cached site list (cache age: {_format_cache_age(cached['age'])})."
+            )
+            return cached["data"]
+        raise FileNotFoundError(
+            f"Bad response while accessing data file URL '{url}': HTTP {status_code}"
+        )
+
+    try:
+        site_data = response.json()
+    except Exception as error:
+        if cached is not None:
+            print(
+                f"Warning: Failed to parse remote site list from '{url}': {error}. "
+                f"Using cached site list (cache age: {_format_cache_age(cached['age'])})."
+            )
+            return cached["data"]
+        raise ValueError(
+            f"Problem parsing json contents at '{url}':  {error}."
+        ) from error
+
+    response_headers = getattr(response, "headers", None) or {}
+    etag = response_headers.get("ETag") or response_headers.get("etag")
+    if use_cache and isinstance(site_data, dict):
+        _write_manifest_cache(url, site_data, etag if isinstance(etag, str) else None)
+    return site_data
 
 
 def _entry_problem(entry) -> str | None:
@@ -170,6 +315,8 @@ class SitesInformation:
             data_file_path: str|None = None,
             honor_exclusions: bool = True,
             do_not_exclude: list[str] | None = None,
+            no_cache: bool = False,
+            cache_ttl: float = CACHE_TTL_SECONDS,
         ):
         """Create Sites Information Object.
 
@@ -217,18 +364,11 @@ class SitesInformation:
         if data_file_path.lower().startswith(("http://", "https://")):
             # Reference is to a URL.
             try:
-                response = requests.get(url=data_file_path, timeout=MANIFEST_TIMEOUT)
-
-                if response.status_code != 200:
-                    raise FileNotFoundError(f"Bad response while accessing "
-                                            f"data file URL '{data_file_path}'."
-                                            )
-                try:
-                    site_data = response.json()
-                except Exception as error:
-                    raise ValueError(
-                        f"Problem parsing json contents at '{data_file_path}':  {error}."
-                    )
+                site_data = _fetch_remote_manifest(
+                    data_file_path,
+                    use_cache=not no_cache,
+                    cache_ttl=cache_ttl,
+                )
                 if isinstance(site_data, dict):
                     site_data = _drop_unusable_entries(site_data)
             except Exception as error:

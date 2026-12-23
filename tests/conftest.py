@@ -9,6 +9,11 @@ def fetch_local_manifest(honor_exclusions: bool = False) -> dict[str, dict[str, 
     sites_iterable: dict[str, dict[str, str]] = {site.name: site.information for site in sites_obj}
     return sites_iterable
 
+@pytest.fixture(autouse=True)
+def isolate_manifest_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHERLOCK_CACHE_DIR", str(tmp_path / ".sherlock-cache"))
+    yield
+
 @pytest.fixture()
 def sites_obj():
     sites_obj = SitesInformation(data_file_path=os.path.join(os.path.dirname(__file__), "../sherlock_project/resources/data.json"), honor_exclusions=False)
