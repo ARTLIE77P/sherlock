@@ -10,23 +10,27 @@ networks.
 import sys
 
 try:
-    from sherlock_project.__init__ import import_error_test_var # noqa: F401
+    from sherlock_project.__init__ import import_error_test_var  # noqa: F401
 except ImportError:
     print("Did you run Sherlock with `python3 sherlock/sherlock.py ...`?")
     print("This is an outdated method. Please see https://sherlockproject.xyz/installation for up to date instructions.")
     sys.exit(1)
 
+import concurrent.futures
+import contextlib
 import csv
-import signal
-import pandas as pd
 import os
 import re
-from argparse import ArgumentParser, RawDescriptionHelpFormatter
+import signal
+import time
+from argparse import ArgumentParser, ArgumentTypeError, RawDescriptionHelpFormatter
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from json import loads as json_loads
 from time import monotonic
-from typing import Optional
 
 import requests
+from colorama import init
 from requests_futures.sessions import FuturesSession
 
 from sherlock_project.__init__ import (
@@ -35,14 +39,222 @@ from sherlock_project.__init__ import (
     __version__,
     forge_api_latest_release,
 )
-
-from sherlock_project.result import QueryStatus
-from sherlock_project.result import QueryResult
-from sherlock_project.notify import QueryNotify
-from sherlock_project.notify import QueryNotifyPrint
+from sherlock_project.notify import QueryNotify, QueryNotifyPrint
+from sherlock_project.result import QueryResult, QueryStatus
 from sherlock_project.sites import SitesInformation
-from colorama import init
-from argparse import ArgumentTypeError
+
+# Only retain response bodies for debugging, and bound their size so a single
+# huge response cannot blow up memory.
+MAX_RESPONSE_TEXT_BYTES = 64 * 1024
+
+DEFAULT_TIMEOUT = 10.0
+DEFAULT_RETRIES = 2
+RETRY_BACKOFF_BASE = 0.25
+MAX_RETRY_BACKOFF = 5.0
+MAX_RETRY_AFTER = 10.0
+UPDATE_CHECK_TIMEOUT = 2.5
+
+SAFE_RETRY_METHODS = {"GET", "HEAD"}
+
+# As WAFs advance and evolve, they will occasionally block Sherlock and
+# lead to false positives and negatives. Fingerprints should be added
+# here to filter results that fail to bypass WAFs. Fingerprints should
+# be highly targetted. Comment at the end of each fingerprint to
+# indicate target and date fingerprinted.
+WAF_HIT_MSGS = [
+    r'.loading-spinner{visibility:hidden}body.no-js .challenge-running{display:none}body.dark{background-color:#222;color:#d9d9d9}body.dark a{color:#fff}body.dark a:hover{color:#ee730a;text-decoration:underline}body.dark .lds-ring div{border-color:#999 transparent transparent}body.dark .font-red{color:#b20f03}body.dark', # 2024-05-13 Cloudflare
+    r'<span id="challenge-error-text">', # 2024-11-11 Cloudflare error page
+    r'AwsWafIntegration.forceRefreshToken', # 2024-11-11 Cloudfront (AWS)
+    r'{return l.onPageView}}),Object.defineProperty(r,"perimeterxIdentifiers",{enumerable:' # 2024-04-09 PerimeterX / Human Security
+]
+
+
+def parse_retry_after(value) -> float | None:
+    """Parse an HTTP Retry-After header value into delay seconds."""
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at is None:
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)  # noqa: UP017
+    return max(0.0, (retry_at - datetime.now(retry_at.tzinfo)).total_seconds())
+
+
+def _backoff_delay(attempt: int) -> float:
+    return min(MAX_RETRY_BACKOFF, RETRY_BACKOFF_BASE * (2 ** attempt))
+
+
+def _is_retryable_response(method: str, status_code: int) -> bool:
+    if method.upper() == "HEAD" and status_code in (405, 501):
+        # Let the caller downgrade HEAD to GET immediately.
+        return False
+    if status_code == 429:
+        return True
+    if status_code >= 500:
+        return method.upper() in SAFE_RETRY_METHODS
+    return False
+
+
+def request_with_retries(
+    request_func,
+    method: str,
+    url: str,
+    *,
+    headers: dict,
+    proxies: dict | None = None,
+    allow_redirects: bool = True,
+    timeout: float = DEFAULT_TIMEOUT,
+    json_payload=None,
+    retries: int = DEFAULT_RETRIES,
+    sleep_fn=None,
+) -> requests.Response:
+    """Perform a request with bounded exponential backoff and Retry-After support.
+
+    Connection errors, timeouts and 429 responses are retried for every method.
+    5xx responses are only retried for safe methods (GET/HEAD); POST/PUT only
+    retry connection errors and 429 responses.
+    """
+    method = method.upper()
+    attempts = max(0, int(retries)) + 1
+    start = monotonic()
+    waiter = sleep_fn or time.sleep
+
+    kwargs = {
+        "headers": headers,
+        "allow_redirects": allow_redirects,
+        "timeout": timeout,
+        "json": json_payload,
+    }
+    if proxies is not None:
+        kwargs["proxies"] = proxies
+
+    for attempt in range(attempts):
+        try:
+            response = request_func(method, url, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
+            retryable = isinstance(error, requests.exceptions.ConnectionError) or method in SAFE_RETRY_METHODS
+            if not retryable or attempt + 1 >= attempts:
+                raise
+            waiter(_backoff_delay(attempt))
+            continue
+        except requests.exceptions.RequestException:
+            raise
+
+        if _is_retryable_response(method, response.status_code) and attempt + 1 < attempts:
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            if retry_after is not None and retry_after > MAX_RETRY_AFTER:
+                # Server asked for longer than our retry budget; do not retry early.
+                response.elapsed = monotonic() - start
+                return response
+            response.close()
+            waiter(retry_after if retry_after is not None else _backoff_delay(attempt))
+            continue
+
+        response.elapsed = monotonic() - start
+        return response
+
+    raise RuntimeError("Request retry loop exited unexpectedly")
+
+
+def perform_probe(request_func, method: str, url: str, **kwargs) -> requests.Response:
+    """Run a probe request, downgrading HEAD to GET if HEAD is unsupported."""
+    method = method.upper()
+    start = monotonic()
+    response = request_with_retries(request_func, method, url, **kwargs)
+    if method == "HEAD" and response.status_code in (405, 501):
+        response.close()
+        response = request_with_retries(request_func, "GET", url, **kwargs)
+    response.elapsed = monotonic() - start
+    return response
+
+
+def evaluate_query_status(
+    status_code: int | None,
+    response_text: str,
+    error_type,
+    error_msg=None,
+    error_code=None,
+    social_network: str = "",
+) -> tuple[QueryStatus, str | None]:
+    """Determine a query status from a completed HTTP response.
+
+    Returns (status, context). Context is non-None when the result is
+    UNKNOWN or an error needs to be surfaced to the caller.
+    """
+    if isinstance(error_type, str):
+        error_type = [error_type]
+    text = response_text or ""
+
+    if any(hit_msg in text for hit_msg in WAF_HIT_MSGS):
+        return QueryStatus.WAF, None
+
+    if any(errtype not in ("message", "status_code", "response_url") for errtype in error_type):
+        return QueryStatus.UNKNOWN, f"Unknown error type '{error_type}' for {social_network}"
+
+    # 429 and 5xx are transient/blocked responses, never evidence that a
+    # username is unavailable (or claimed).
+    if status_code is not None and (status_code == 429 or status_code >= 500):
+        return QueryStatus.UNKNOWN, f"HTTP {status_code}"
+
+    query_status = QueryStatus.UNKNOWN
+    context = None
+
+    if "message" in error_type:
+        error_flag = True
+        if error_msg is not None:
+            errors = [error_msg] if isinstance(error_msg, str) else error_msg
+            for error in errors:
+                if error in text:
+                    error_flag = False
+                    break
+        if not error_flag:
+            query_status = QueryStatus.AVAILABLE
+        elif status_code is not None and 200 <= status_code < 300:
+            query_status = QueryStatus.CLAIMED
+        else:
+            query_status = QueryStatus.UNKNOWN
+            context = f"HTTP {status_code}" if status_code is not None else "Missing HTTP status"
+
+    if "status_code" in error_type and query_status is not QueryStatus.AVAILABLE:
+        error_codes = error_code
+        if isinstance(error_codes, int):
+            error_codes = [error_codes]
+
+        if error_codes is not None and status_code in error_codes:
+            query_status = QueryStatus.AVAILABLE
+            context = None
+        elif status_code is None:
+            query_status = QueryStatus.UNKNOWN
+            context = "Missing HTTP status"
+        elif status_code == 204:
+            query_status = QueryStatus.UNKNOWN
+            context = "HTTP 204"
+        elif status_code >= 300 or status_code < 200:
+            query_status = QueryStatus.AVAILABLE
+            context = None
+        else:
+            query_status = QueryStatus.CLAIMED
+            context = None
+
+    if "response_url" in error_type and query_status is not QueryStatus.AVAILABLE:
+        if status_code is not None and 200 <= status_code < 300:
+            query_status = QueryStatus.CLAIMED
+        else:
+            query_status = QueryStatus.AVAILABLE
+        context = None
+
+    return query_status, context
 
 
 class SherlockFuturesSession(FuturesSession):
@@ -174,8 +386,10 @@ def sherlock(
     site_data: dict[str, dict[str, str]],
     query_notify: QueryNotify,
     dump_response: bool = False,
-    proxy: Optional[str] = None,
-    timeout: int = 60,
+    proxy: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+    ordered: bool = False,
 ) -> dict[str, dict[str, str | QueryResult]]:
     """Run Sherlock Analysis.
 
@@ -190,7 +404,11 @@ def sherlock(
                               query results.
     proxy                  -- String indicating the proxy URL
     timeout                -- Time in seconds to wait before timing out request.
-                              Default is 60 seconds.
+                              Default is 10 seconds.
+    retries                -- Number of retries for retryable failures.
+                              Default is 2.
+    ordered                -- If True, notify results in the original site order
+                              instead of completion order. Default is False.
 
     Return Value:
     Dictionary containing results from report. Key of dictionary is the name
@@ -214,25 +432,39 @@ def sherlock(
 
     # Limit number of workers to 20.
     # This is probably vastly overkill.
-    if len(site_data) >= 20:
-        max_workers = 20
-    else:
-        max_workers = len(site_data)
+    max_workers = min(20, max(1, len(site_data)))
 
     # Create multi-threaded session for all requests.
     session = SherlockFuturesSession(
         max_workers=max_workers, session=underlying_session
     )
 
-    # Results from analysis of all sites
+    # Results from analysis of all sites, inserted in the original site order.
     results_total = {}
 
-    # First create futures for all requests. This allows for the requests to run in parallel
-    for social_network, net_info in site_data.items():
-        # Results from analysis of this specific site
-        results_site = {"url_main": net_info.get("urlMain")}
+    # Per-site state kept locally; futures are never stored on the caller's site_data.
+    entries = []
 
-        # Record URL of main site
+    # Site entries that still require an HTTP request.
+    tasks = []
+
+    def make_entry(social_network, net_info):
+        results_site = {"url_main": net_info.get("urlMain")}
+        results_total[social_network] = results_site
+        entry = {
+            "name": social_network,
+            "net_info": net_info,
+            "results_site": results_site,
+            "result": None,
+            "notified": False,
+        }
+        entries.append(entry)
+        return entry
+
+    # Prepare local state for all sites. Requests are submitted later in batches.
+    for social_network, net_info in site_data.items():
+        entry = make_entry(social_network, net_info)
+        results_site = entry["results_site"]
 
         # A user agent is needed because some sites don't return the correct
         # information since they think that we are bots (Which we actually are...)
@@ -251,112 +483,88 @@ def sherlock(
         regex_check = net_info.get("regexCheck")
         if regex_check and re.search(regex_check, username) is None:
             # No need to do the check at the site: this username is not allowed.
-            results_site["status"] = QueryResult(
-                username, social_network, url, QueryStatus.ILLEGAL
-            )
+            result = QueryResult(username, social_network, url, QueryStatus.ILLEGAL)
+            results_site["status"] = result
             results_site["url_user"] = ""
             results_site["http_status"] = ""
             results_site["response_text"] = ""
-            query_notify.update(results_site["status"])
-        else:
-            # URL of user on site (if it exists)
-            results_site["url_user"] = url
-            url_probe = net_info.get("urlProbe")
-            request_method = net_info.get("request_method")
-            request_payload = net_info.get("request_payload")
-            request = None
-
-            if request_method is not None:
-                if request_method == "GET":
-                    request = session.get
-                elif request_method == "HEAD":
-                    request = session.head
-                elif request_method == "POST":
-                    request = session.post
-                elif request_method == "PUT":
-                    request = session.put
-                else:
-                    raise RuntimeError(f"Unsupported request_method for {url}")
-
-            if request_payload is not None:
-                request_payload = interpolate_string(request_payload, username)
-
-            if url_probe is None:
-                # Probe URL is normal one seen by people out on the web.
-                url_probe = url
-            else:
-                # There is a special URL for probing existence separate
-                # from where the user profile normally can be found.
-                url_probe = interpolate_string(url_probe, username)
-
-            if request is None:
-                if net_info["errorType"] == "status_code":
-                    # In most cases when we are detecting by status code,
-                    # it is not necessary to get the entire body:  we can
-                    # detect fine with just the HEAD response.
-                    request = session.head
-                else:
-                    # Either this detect method needs the content associated
-                    # with the GET response, or this specific website will
-                    # not respond properly unless we request the whole page.
-                    request = session.get
-
-            if net_info["errorType"] == "response_url":
-                # Site forwards request to a different URL if username not
-                # found.  Disallow the redirect so we can capture the
-                # http status from the original URL request.
-                allow_redirects = False
-            else:
-                # Allow whatever redirect that the site wants to do.
-                # The final result of the request will be what is available.
-                allow_redirects = True
-
-            # This future starts running the request in a new thread, doesn't block the main thread
-            if proxy is not None:
-                proxies = {"http": proxy, "https": proxy}
-                future = request(
-                    url=url_probe,
-                    headers=headers,
-                    proxies=proxies,
-                    allow_redirects=allow_redirects,
-                    timeout=timeout,
-                    json=request_payload,
-                )
-            else:
-                future = request(
-                    url=url_probe,
-                    headers=headers,
-                    allow_redirects=allow_redirects,
-                    timeout=timeout,
-                    json=request_payload,
-                )
-
-            # Store future in data for access later
-            net_info["request_future"] = future
-
-        # Add this site's results into final dictionary with all the other results.
-        results_total[social_network] = results_site
-
-    # Open the file containing account links
-    for social_network, net_info in site_data.items():
-        # Retrieve results again
-        results_site = results_total.get(social_network)
-
-        # Retrieve other site information again
-        url = results_site.get("url_user")
-        status = results_site.get("status")
-        if status is not None:
-            # We have already determined the user doesn't exist here
+            entry["result"] = result
             continue
 
-        # Get the expected error type
-        error_type = net_info["errorType"]
-        if isinstance(error_type, str):
-            error_type: list[str] = [error_type]
+        # URL of user on site (if it exists)
+        results_site["url_user"] = url
+        url_probe = net_info.get("urlProbe")
+        request_method = net_info.get("request_method")
+        request_payload = net_info.get("request_payload")
+        raw_error_type = net_info["errorType"]
+        error_type = [raw_error_type] if isinstance(raw_error_type, str) else list(raw_error_type)
 
-        # Retrieve future and ensure it has finished
-        future = net_info["request_future"]
-        r, error_text, exception_text = get_response(
+        if request_method is not None:
+            if request_method not in ("GET", "HEAD", "POST", "PUT"):
+                raise RuntimeError(f"Unsupported request_method for {url}")
+            method = request_method
+        elif "status_code" in error_type:
+            # In most cases when we are detecting by status code,
+            # it is not necessary to get the entire body:  we can
+            # detect fine with just the HEAD response.
+            method = "HEAD"
+        else:
+            # Either this detect method needs the content associated
+            # with the GET response, or this specific website will
+            # not respond properly unless we request the whole page.
+            method = "GET"
+
+        if request_payload is not None:
+            request_payload = interpolate_string(request_payload, username)
+
+        if url_probe is None:
+            # Probe URL is normal one seen by people out on the web.
+            url_probe = url
+        else:
+            # There is a special URL for probing existence separate
+            # from where the user profile normally can be found.
+            url_probe = interpolate_string(url_probe, username)
+
+        # Site forwards request to a different URL if username not found.
+        # Disallow the redirect so we can capture the http status from the
+        # original URL request.
+        allow_redirects = "response_url" not in error_type
+
+        entry.update(
+            {
+                "url": url,
+                "url_probe": url_probe,
+                "method": method,
+                "headers": headers,
+                "proxies": {"http": proxy, "https": proxy} if proxy is not None else None,
+                "allow_redirects": allow_redirects,
+                "error_type": error_type,
+                "request_payload": request_payload,
+            }
+        )
+        tasks.append(entry)
+
+    def notify_entry(entry):
+        if not entry["notified"] and entry["result"] is not None:
+            query_notify.update(entry["result"])
+            entry["notified"] = True
+
+    emit_index = 0
+
+    def flush_ordered():
+        nonlocal emit_index
+        while emit_index < len(entries) and entries[emit_index]["result"] is not None:
+            notify_entry(entries[emit_index])
+            emit_index += 1
+
+    def finish_entry(entry, future):
+        social_network = entry["name"]
+        net_info = entry["net_info"]
+        results_site = entry["results_site"]
+        url = entry["url"]
+        error_type = entry["error_type"]
+
+        r, error_text, _exception_text = get_response(
             request_future=future, error_type=error_type, social_network=social_network
         )
 
@@ -371,86 +579,30 @@ def sherlock(
             http_status = r.status_code
         except Exception:
             http_status = "?"
-        try:
-            response_text = r.text.encode(r.encoding or "UTF-8")
-        except Exception:
+
+        if dump_response:
+            try:
+                response_text = r.text.encode(r.encoding or "UTF-8")[:MAX_RESPONSE_TEXT_BYTES]
+            except Exception:
+                response_text = ""
+        else:
             response_text = ""
 
         query_status = QueryStatus.UNKNOWN
         error_context = None
 
-        # As WAFs advance and evolve, they will occasionally block Sherlock and
-        # lead to false positives and negatives. Fingerprints should be added
-        # here to filter results that fail to bypass WAFs. Fingerprints should
-        # be highly targetted. Comment at the end of each fingerprint to
-        # indicate target and date fingerprinted.
-        WAFHitMsgs = [
-            r'.loading-spinner{visibility:hidden}body.no-js .challenge-running{display:none}body.dark{background-color:#222;color:#d9d9d9}body.dark a{color:#fff}body.dark a:hover{color:#ee730a;text-decoration:underline}body.dark .lds-ring div{border-color:#999 transparent transparent}body.dark .font-red{color:#b20f03}body.dark', # 2024-05-13 Cloudflare
-            r'<span id="challenge-error-text">', # 2024-11-11 Cloudflare error page
-            r'AwsWafIntegration.forceRefreshToken', # 2024-11-11 Cloudfront (AWS)
-            r'{return l.onPageView}}),Object.defineProperty(r,"perimeterxIdentifiers",{enumerable:' # 2024-04-09 PerimeterX / Human Security
-        ]
-
         if error_text is not None:
             error_context = error_text
-
-        elif any(hitMsg in r.text for hitMsg in WAFHitMsgs):
-            query_status = QueryStatus.WAF
-
         else:
-            if any(errtype not in ["message", "status_code", "response_url"] for errtype in error_type):
-                error_context = f"Unknown error type '{error_type}' for {social_network}"
-                query_status = QueryStatus.UNKNOWN
-            else:
-                if "message" in error_type:
-                    # error_flag True denotes no error found in the HTML
-                    # error_flag False denotes error found in the HTML
-                    error_flag = True
-                    errors = net_info.get("errorMsg")
-                    # errors will hold the error message
-                    # it can be string or list
-                    # by isinstance method we can detect that
-                    # and handle the case for strings as normal procedure
-                    # and if its list we can iterate the errors
-                    if isinstance(errors, str):
-                        # Checks if the error message is in the HTML
-                        # if error is present we will set flag to False
-                        if errors in r.text:
-                            error_flag = False
-                    else:
-                        # If it's list, it will iterate all the error message
-                        for error in errors:
-                            if error in r.text:
-                                error_flag = False
-                                break
-                    if error_flag:
-                        query_status = QueryStatus.CLAIMED
-                    else:
-                        query_status = QueryStatus.AVAILABLE
-
-                if "status_code" in error_type and query_status is not QueryStatus.AVAILABLE:
-                    error_codes = net_info.get("errorCode")
-                    query_status = QueryStatus.CLAIMED
-
-                    # Type consistency, allowing for both singlets and lists in manifest
-                    if isinstance(error_codes, int):
-                        error_codes = [error_codes]
-
-                    if error_codes is not None and r.status_code in error_codes:
-                        query_status = QueryStatus.AVAILABLE
-                    elif r.status_code >= 300 or r.status_code < 200:
-                        query_status = QueryStatus.AVAILABLE
-
-                if "response_url" in error_type and query_status is not QueryStatus.AVAILABLE:
-                    # For this detection method, we have turned off the redirect.
-                    # So, there is no need to check the response URL: it will always
-                    # match the request.  Instead, we will ensure that the response
-                    # code indicates that the request was successful (i.e. no 404, or
-                    # forward to some odd redirect).
-                    if 200 <= r.status_code < 300:
-                        query_status = QueryStatus.CLAIMED
-                    else:
-                        query_status = QueryStatus.AVAILABLE
+            response_body = getattr(r, "text", "")
+            query_status, error_context = evaluate_query_status(
+                http_status if isinstance(http_status, int) else None,
+                response_body,
+                error_type,
+                error_msg=net_info.get("errorMsg"),
+                error_code=net_info.get("errorCode"),
+                social_network=social_network,
+            )
 
         if dump_response:
             print("+++++++++++++++++++++")
@@ -480,8 +632,7 @@ def sherlock(
             print("VERDICT       : " + str(query_status))
             print("+++++++++++++++++++++")
 
-        # Notify caller about results of query.
-        result: QueryResult = QueryResult(
+        result = QueryResult(
             username=username,
             site_name=social_network,
             site_url_user=url,
@@ -489,17 +640,65 @@ def sherlock(
             query_time=response_time,
             context=error_context,
         )
-        query_notify.update(result)
 
-        # Save status of request
+        # Save status and request metadata
         results_site["status"] = result
-
-        # Save results from request
         results_site["http_status"] = http_status
         results_site["response_text"] = response_text
+        entry["result"] = result
 
-        # Add this site's results into final dictionary with all of the other results.
-        results_total[social_network] = results_site
+        if ordered:
+            flush_ordered()
+        else:
+            notify_entry(entry)
+
+    # Notify already-resolved entries (illegal usernames).
+    if ordered:
+        flush_ordered()
+    else:
+        for entry in entries:
+            if entry["result"] is not None:
+                notify_entry(entry)
+
+    # Submit requests in a bounded sliding window so only a limited number of
+    # requests are in flight at once. Consume results as they complete.
+    pending = {}
+    inflight_limit = max_workers
+    task_iter = iter(tasks)
+
+    def submit_more():
+        while len(pending) < inflight_limit:
+            try:
+                entry = next(task_iter)
+            except StopIteration:
+                return
+            future = session.executor.submit(
+                perform_probe,
+                underlying_session.request,
+                entry["method"],
+                entry["url_probe"],
+                headers=entry["headers"],
+                proxies=entry["proxies"],
+                allow_redirects=entry["allow_redirects"],
+                timeout=timeout,
+                json_payload=entry["request_payload"],
+                retries=retries,
+            )
+            pending[future] = entry
+
+    try:
+        submit_more()
+        while pending:
+            done, _ = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for future in done:
+                entry = pending.pop(future)
+                finish_entry(entry, future)
+                submit_more()
+    finally:
+        session.close()
+        underlying_session.close()
 
     return results_total
 
@@ -527,6 +726,21 @@ def timeout_check(value):
         )
 
     return float_value
+
+
+def retries_check(value):
+    """Check that the retries argument is a non-negative integer."""
+    try:
+        int_value = int(value)
+    except (TypeError, ValueError):
+        raise ArgumentTypeError(
+            f"Invalid retries value: {value}. Retries must be a non-negative integer."
+        )
+    if int_value < 0:
+        raise ArgumentTypeError(
+            f"Invalid retries value: {value}. Retries must be a non-negative integer."
+        )
+    return int_value
 
 
 def handler(signal_received, frame):
@@ -622,8 +836,25 @@ def main():
         metavar="TIMEOUT",
         dest="timeout",
         type=timeout_check,
-        default=60,
-        help="Time (in seconds) to wait for response to requests (Default: 60)",
+        default=DEFAULT_TIMEOUT,
+        help=f"Time (in seconds) to wait for response to requests (Default: {DEFAULT_TIMEOUT:g})",
+    )
+    parser.add_argument(
+        "--retries",
+        action="store",
+        metavar="RETRIES",
+        dest="retries",
+        type=retries_check,
+        default=DEFAULT_RETRIES,
+        help=f"Number of retries for connection errors, timeouts, 429 and retryable 5xx responses (Default: {DEFAULT_RETRIES})",
+    )
+    parser.add_argument(
+        "--ordered",
+        "--ordered-output",
+        action="store_true",
+        dest="ordered",
+        default=False,
+        help="Print results in the original site order instead of completion order.",
     )
     parser.add_argument(
         "--print-all",
@@ -693,25 +924,35 @@ def main():
         help="Ignore upstream exclusions (may return more false positives)",
     )
 
+    parser.add_argument(
+        "--no-version-check",
+        "--no-update-check",
+        action="store_false",
+        dest="version_check",
+        default=True,
+        help="Disable the startup check for newer Sherlock releases.",
+    )
+
     args = parser.parse_args()
 
     # If the user presses CTRL-C, exit gracefully without throwing errors
     signal.signal(signal.SIGINT, handler)
 
-    # Check for newer version of Sherlock. If it exists, let the user know about it
-    try:
-        latest_release_raw = requests.get(forge_api_latest_release, timeout=10).text
-        latest_release_json = json_loads(latest_release_raw)
-        latest_remote_tag = latest_release_json["tag_name"]
+    # Check for newer version of Sherlock. If it exists, let the user know about it.
+    # This is optional, short-lived, and failures are silent so startup is not blocked.
+    if args.version_check:
+        with contextlib.suppress(Exception):
+            latest_release_raw = requests.get(
+                forge_api_latest_release, timeout=UPDATE_CHECK_TIMEOUT
+            ).text
+            latest_release_json = json_loads(latest_release_raw)
+            latest_remote_tag = latest_release_json["tag_name"]
 
-        if latest_remote_tag[1:] != __version__:
-            print(
-                f"Update available! {__version__} --> {latest_remote_tag[1:]}"
-                f"\n{latest_release_json['html_url']}"
-            )
-
-    except Exception as error:
-        print(f"A problem occurred while checking for an update: {error}")
+            if latest_remote_tag[1:] != __version__:
+                print(
+                    f"Update available! {__version__} --> {latest_remote_tag[1:]}"
+                    f"\n{latest_release_json['html_url']}"
+                )
 
     # Make prompts
     if args.proxy is not None:
@@ -820,6 +1061,8 @@ def main():
             dump_response=args.dump_response,
             proxy=args.proxy,
             timeout=args.timeout,
+            retries=args.retries,
+            ordered=args.ordered,
         )
 
         if args.output:
@@ -886,6 +1129,8 @@ def main():
                         ]
                     )
         if args.xlsx:
+            import pandas as pd
+
             usernames = []
             names = []
             url_main = []

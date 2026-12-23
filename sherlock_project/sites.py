@@ -4,12 +4,15 @@ This module supports storing information about websites.
 This is the raw data that will be used to search for usernames.
 """
 import json
-import requests
+import os
 import secrets
 
+import requests
 
 MANIFEST_URL = "https://data.sherlockproject.xyz"
 EXCLUSIONS_URL = "https://raw.githubusercontent.com/sherlock-project/sherlock/refs/heads/exclusions/false_positive_exclusions.txt"
+MANIFEST_TIMEOUT = 10
+PACKAGED_DATA_PATH = os.path.join(os.path.dirname(__file__), "resources", "data.json")
 
 class SiteInformation:
     def __init__(self, name, url_home, url_username_format, username_claimed,
@@ -123,22 +126,30 @@ class SitesInformation:
         if data_file_path.lower().startswith("http"):
             # Reference is to a URL.
             try:
-                response = requests.get(url=data_file_path, timeout=30)
-            except Exception as error:
-                raise FileNotFoundError(
-                    f"Problem while attempting to access data file URL '{data_file_path}':  {error}"
-                )
+                response = requests.get(url=data_file_path, timeout=MANIFEST_TIMEOUT)
 
-            if response.status_code != 200:
-                raise FileNotFoundError(f"Bad response while accessing "
-                                        f"data file URL '{data_file_path}'."
-                                        )
-            try:
-                site_data = response.json()
-            except Exception as error:
-                raise ValueError(
-                    f"Problem parsing json contents at '{data_file_path}':  {error}."
+                if response.status_code != 200:
+                    raise FileNotFoundError(f"Bad response while accessing "
+                                            f"data file URL '{data_file_path}'."
+                                            )
+                try:
+                    site_data = response.json()
+                except Exception as error:
+                    raise ValueError(
+                        f"Problem parsing json contents at '{data_file_path}':  {error}."
+                    )
+            except Exception as error:  # noqa: BLE001 - fall back on any remote failure
+                print(
+                    f"Warning: Failed to load remote site list from '{data_file_path}': {error}. "
+                    f"Falling back to bundled site list '{PACKAGED_DATA_PATH}'."
                 )
+                try:
+                    with open(PACKAGED_DATA_PATH, "r", encoding="utf-8") as file:
+                        site_data = json.load(file)
+                except (OSError, ValueError) as fallback_error:
+                    raise FileNotFoundError(
+                        f"Problem while attempting to access data file '{PACKAGED_DATA_PATH}':  {fallback_error}"
+                    ) from fallback_error
 
         else:
             # Reference is to a file.
