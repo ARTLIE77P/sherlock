@@ -110,7 +110,7 @@ class QueryNotifyPrint(QueryNotify):
     Query notify class that prints results.
     """
 
-    def __init__(self, result=None, verbose=False, print_all=False, browse=False):
+    def __init__(self, result=None, verbose=False, print_all=False, print_found=False, browse=False):
         """Create Query Notify Print Object.
 
         Contains information about a specific method of notifying the results
@@ -121,7 +121,8 @@ class QueryNotifyPrint(QueryNotify):
         result                 -- Object of type QueryResult() containing
                                   results for this query.
         verbose                -- Boolean indicating whether to give verbose output.
-        print_all              -- Boolean indicating whether to only print all sites, including not found.
+        print_all              -- Boolean indicating whether to print all sites, including not found.
+        print_found            -- Boolean indicating whether to print sites where the username was found.
         browse                 -- Boolean indicating whether to open found sites in a web browser.
 
         Return Value:
@@ -131,6 +132,7 @@ class QueryNotifyPrint(QueryNotify):
         super().__init__(result)
         self.verbose = verbose
         self.print_all = print_all
+        self.print_found = print_found
         self.browse = browse
 
 
@@ -195,14 +197,15 @@ class QueryNotifyPrint(QueryNotify):
         # Output to the terminal is desired.
         if result.status == QueryStatus.CLAIMED:
             self.countResults()
-            print(Style.BRIGHT + Fore.WHITE + "[" +
-                  Fore.GREEN + "+" +
-                  Fore.WHITE + "]" +
-                  response_time_text +
-                  Fore.GREEN +
-                  f" {self.result.site_name}: " +
-                  Style.RESET_ALL +
-                  f"{self.result.site_url_user}")
+            if self.print_found or self.print_all:
+                print(Style.BRIGHT + Fore.WHITE + "[" +
+                      Fore.GREEN + "+" +
+                      Fore.WHITE + "]" +
+                      response_time_text +
+                      Fore.GREEN +
+                      f" {self.result.site_name}: " +
+                      Style.RESET_ALL +
+                      f"{self.result.site_url_user}")
             if self.browse:
                 webbrowser.open(self.result.site_url_user, 2)
 

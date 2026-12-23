@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from json import loads as json_loads
 from time import monotonic
+from urllib.parse import urlsplit
 
 import requests
 from colorama import init
@@ -743,6 +744,115 @@ def retries_check(value):
     return int_value
 
 
+def report_path(username, extension, output=None, folderoutput=None, prefix=""):
+    """Resolve the output path for a username and report format."""
+    if output:
+        return output
+    filename = f"{prefix}{username}.{extension}"
+    if folderoutput:
+        return os.path.join(folderoutput, filename)
+    return filename
+
+
+def _report_rows(results, print_found=False, print_all=False):
+    """Yield (site, result) pairs included in csv/xlsx exports.
+
+    Export scope is intentionally decoupled from terminal --print-all.
+    """
+    del print_all
+    for site, result in results.items():
+        status = result.get("status")
+        if print_found and (status is None or status.status != QueryStatus.CLAIMED):
+            continue
+        yield site, result
+
+
+def write_txt_report(result_file, username, results, print_found=False, print_all=False):
+    del username, print_found, print_all
+    with open(result_file, "w", encoding="utf-8") as file:
+        exists_counter = 0
+        for website_name in results:
+            dictionary = results[website_name]
+            if dictionary.get("status").status == QueryStatus.CLAIMED:
+                exists_counter += 1
+                file.write(dictionary["url_user"] + "\n")
+        file.write(f"Total Websites Username Detected On : {exists_counter}\n")
+
+
+def write_csv_report(result_file, username, results, print_found=False, print_all=False):
+    with open(result_file, "w", newline="", encoding="utf-8") as csv_report:
+        writer = csv.writer(csv_report)
+        writer.writerow(
+            [
+                "username",
+                "name",
+                "url_main",
+                "url_user",
+                "exists",
+                "http_status",
+                "response_time_s",
+            ]
+        )
+        for site, result in _report_rows(results, print_found, print_all):
+            response_time_s = result["status"].query_time
+            writer.writerow(
+                [
+                    username,
+                    site,
+                    result["url_main"],
+                    result["url_user"],
+                    str(result["status"].status),
+                    result["http_status"],
+                    "" if response_time_s is None else response_time_s,
+                ]
+            )
+
+
+def excel_hyperlink(url):
+    """Build a safe Excel HYPERLINK formula, or blank for an empty URL."""
+    if not url:
+        return ""
+    escaped = str(url).replace('"', '""').replace("\r", "").replace("\n", "")
+    return f'=HYPERLINK("{escaped}")'
+
+
+def write_xlsx_report(result_file, username, results, print_found=False, print_all=False):
+    import pandas as pd
+
+    rows = list(_report_rows(results, print_found, print_all))
+    response_times = [result["status"].query_time for _, result in rows]
+    dataframe = pd.DataFrame(
+        {
+            "username": [username] * len(rows),
+            "name": [site for site, _ in rows],
+            "url_main": [excel_hyperlink(result["url_main"]) for _, result in rows],
+            "url_user": [excel_hyperlink(result["url_user"]) for _, result in rows],
+            "exists": [str(result["status"].status) for _, result in rows],
+            "http_status": [result["http_status"] for _, result in rows],
+            "response_time_s": ["" if t is None else t for t in response_times],
+        }
+    )
+    with open(result_file, "wb") as xlsx_report:
+        dataframe.to_excel(
+            xlsx_report, sheet_name="sheet1", index=False, engine="openpyxl"
+        )
+
+
+def redact_proxy_url(proxy_url):
+    """Return a proxy URL with credentials removed, keeping scheme and host:port."""
+    if not proxy_url:
+        return ""
+    candidate = proxy_url if "://" in proxy_url else "//" + proxy_url
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return "<redacted>"
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    if parsed.scheme:
+        return f"{parsed.scheme}://{netloc}"
+    return netloc
+
+
 def handler(signal_received, frame):
     """Exit gracefully without throwing errors
 
@@ -867,7 +977,7 @@ def main():
         "--print-found",
         action="store_true",
         dest="print_found",
-        default=True,
+        default=False,
         help="Output sites where the username was found (also if exported as file).",
     )
     parser.add_argument(
@@ -956,7 +1066,7 @@ def main():
 
     # Make prompts
     if args.proxy is not None:
-        print("Using the proxy: " + args.proxy)
+        print("Using the proxy: " + redact_proxy_url(args.proxy))
 
     if args.no_color:
         # Disable color output.
@@ -1042,7 +1152,11 @@ def main():
 
     # Create notify object for query results.
     query_notify = QueryNotifyPrint(
-        result=None, verbose=args.verbose, print_all=args.print_all, browse=args.browse
+        result=None,
+        verbose=args.verbose,
+        print_all=args.print_all,
+        print_found=args.print_found,
+        browse=args.browse,
     )
 
     # Run report on all specified users.
@@ -1065,111 +1179,29 @@ def main():
             ordered=args.ordered,
         )
 
-        if args.output:
-            result_file = args.output
-        elif args.folderoutput:
-            # The usernames results should be stored in a targeted folder.
-            # If the folder doesn't exist, create it first
-            os.makedirs(args.folderoutput, exist_ok=True)
-            result_file = os.path.join(args.folderoutput, f"{username}.txt")
-        else:
-            result_file = f"{username}.txt"
-
-        if args.output_txt:
-            with open(result_file, "w", encoding="utf-8") as file:
-                exists_counter = 0
-                for website_name in results:
-                    dictionary = results[website_name]
-                    if dictionary.get("status").status == QueryStatus.CLAIMED:
-                        exists_counter += 1
-                        file.write(dictionary["url_user"] + "\n")
-                file.write(f"Total Websites Username Detected On : {exists_counter}\n")
-
-        if args.csv:
-            result_file = f"{username}.csv"
-            if args.folderoutput:
-                # The usernames results should be stored in a targeted folder.
-                # If the folder doesn't exist, create it first
-                os.makedirs(args.folderoutput, exist_ok=True)
-                result_file = os.path.join(args.folderoutput, result_file)
-
-            with open(result_file, "w", newline="", encoding="utf-8") as csv_report:
-                writer = csv.writer(csv_report)
-                writer.writerow(
-                    [
-                        "username",
-                        "name",
-                        "url_main",
-                        "url_user",
-                        "exists",
-                        "http_status",
-                        "response_time_s",
-                    ]
-                )
-                for site in results:
-                    if (
-                        args.print_found
-                        and not args.print_all
-                        and results[site]["status"].status != QueryStatus.CLAIMED
-                    ):
-                        continue
-
-                    response_time_s = results[site]["status"].query_time
-                    if response_time_s is None:
-                        response_time_s = ""
-                    writer.writerow(
-                        [
-                            username,
-                            site,
-                            results[site]["url_main"],
-                            results[site]["url_user"],
-                            str(results[site]["status"].status),
-                            results[site]["http_status"],
-                            response_time_s,
-                        ]
-                    )
-        if args.xlsx:
-            import pandas as pd
-
-            usernames = []
-            names = []
-            url_main = []
-            url_user = []
-            exists = []
-            http_status = []
-            response_time_s = []
-
-            for site in results:
-                if (
-                    args.print_found
-                    and not args.print_all
-                    and results[site]["status"].status != QueryStatus.CLAIMED
-                ):
-                    continue
-
-                if response_time_s is None:
-                    response_time_s.append("")
-                else:
-                    response_time_s.append(results[site]["status"].query_time)
-                usernames.append(username)
-                names.append(site)
-                url_main.append(results[site]["url_main"])
-                url_user.append(results[site]["url_user"])
-                exists.append(str(results[site]["status"].status))
-                http_status.append(results[site]["http_status"])
-
-            DataFrame = pd.DataFrame(
-                {
-                    "username": usernames,
-                    "name": names,
-                    "url_main": [f'=HYPERLINK(\"{u}\")' for u in url_main],
-                    "url_user": [f'=HYPERLINK(\"{u}\")' for u in url_user],
-                    "exists": exists,
-                    "http_status": http_status,
-                    "response_time_s": response_time_s,
-                }
+        # --output without an explicit format keeps its historical meaning of
+        # writing the text report to that file.
+        write_txt = args.output_txt or (
+            args.output is not None and not args.csv and not args.xlsx
+        )
+        reports = (
+            ("txt", write_txt, write_txt_report),
+            ("csv", args.csv, write_csv_report),
+            ("xlsx", args.xlsx, write_xlsx_report),
+        )
+        for extension, enabled, writer in reports:
+            if not enabled:
+                continue
+            result_file = report_path(
+                username,
+                extension,
+                output=args.output,
+                folderoutput=args.folderoutput,
             )
-            DataFrame.to_excel(f"{username}.xlsx", sheet_name="sheet1", index=False)
+            parent = os.path.dirname(result_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            writer(result_file, username, results, print_found=args.print_found)
 
         print()
     query_notify.finish()
