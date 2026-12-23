@@ -4,6 +4,8 @@ import csv
 import json
 import os
 import sys
+import threading
+import time
 from argparse import ArgumentTypeError
 
 import pytest
@@ -15,7 +17,10 @@ from sherlock_project.notify import QueryNotify, QueryNotifyPrint
 from sherlock_project.result import QueryResult, QueryStatus
 from sherlock_project.sherlock import (
     XLSX_ILLEGAL_CHARACTERS_RE,
+    evaluate_query_status,
     handler,
+    jobs_check,
+    normalize_error_types,
     pull_request_manifest_url,
     report_path,
     safe_result_filename,
@@ -29,7 +34,7 @@ from sherlock_project.sherlock import (
     xlsx_hyperlink,
     xlsx_safe,
 )
-from sherlock_project.sites import SitesInformation
+from sherlock_project.sites import SiteInformation, SitesInformation
 
 
 def test_timeout_check_rejects_invalid_values():
@@ -42,6 +47,143 @@ def test_timeout_check_accepts_valid_values():
     assert timeout_check("1") == 1.0
     assert timeout_check("0.5") == 0.5
     assert timeout_check("60") == 60.0
+
+
+def test_normalize_error_types_and_status_code_response_url_combination(monkeypatch):
+    assert normalize_error_types("message") == {"message"}
+    assert normalize_error_types(["status_code", "response_url"]) == {
+        "status_code",
+        "response_url",
+    }
+
+    captured = {}
+
+    class FakeResponse:
+        def __init__(self, status_code):
+            self.status_code = status_code
+            self.text = ""
+            self.encoding = "utf-8"
+            self.headers = {}
+            self.elapsed = 0.01
+            self.url = "https://example.test/someone"
+
+    def fake_probe(request_func, method, url, **kwargs):
+        captured["method"] = method
+        captured["allow_redirects"] = kwargs["allow_redirects"]
+        return FakeResponse(200)
+
+    monkeypatch.setattr(sherlock_module, "perform_probe", fake_probe)
+    site_data = {
+        "Example": {
+            "urlMain": "https://example.test",
+            "url": "https://example.test/{}",
+            "errorType": ["status_code", "response_url"],
+            "errorUrl": "https://example.test/missing",
+        }
+    }
+    results = sherlock("someone", site_data, QueryNotify())
+    assert captured == {"method": "GET", "allow_redirects": False}
+    assert results["Example"]["status"].status is QueryStatus.CLAIMED
+
+    # Combined status_code + response_url logic also handles a missing profile.
+    monkeypatch.setattr(
+        sherlock_module,
+        "perform_probe",
+        lambda *args, **kwargs: FakeResponse(404),
+    )
+    results = sherlock("someone", site_data, QueryNotify())
+    assert results["Example"]["status"].status is QueryStatus.AVAILABLE
+
+
+def test_response_url_uses_error_url_when_response_lands_on_error_page():
+    status, _ = evaluate_query_status(
+        200,
+        "",
+        ["response_url"],
+        response_url="https://example.test/missing",
+        error_url="https://example.test/missing",
+    )
+    assert status is QueryStatus.AVAILABLE
+    status, _ = evaluate_query_status(
+        200,
+        "",
+        ["response_url"],
+        response_url="https://example.test/someone",
+        error_url="https://example.test/missing",
+    )
+    assert status is QueryStatus.CLAIMED
+
+
+def test_site_information_preserves_explicit_unclaimed_username():
+    site = SiteInformation(
+        "Example",
+        "https://example.com",
+        "https://example.com/{}",
+        "claimed-user",
+        {"urlMain": "https://example.com"},
+        False,
+        username_unclaimed="available-user",
+    )
+    assert site.username_unclaimed == "available-user"
+
+
+def test_jobs_check_validation():
+    assert jobs_check("1") == 1
+    assert jobs_check("8") == 8
+    for value in ("0", "-1", "abc"):
+        with pytest.raises(ArgumentTypeError):
+            jobs_check(value)
+
+
+def test_jobs_limits_inflight_requests(monkeypatch):
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = 404
+            self.text = ""
+            self.encoding = "utf-8"
+            self.headers = {}
+            self.elapsed = 0.01
+            self.url = "https://example.test/someone"
+
+    def fake_probe(request_func, method, url, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return FakeResponse()
+
+    monkeypatch.setattr(sherlock_module, "perform_probe", fake_probe)
+    site_data = {
+        f"Site{i}": {
+            "urlMain": "https://example.test",
+            "url": "https://example.test/{}",
+            "errorType": "status_code",
+        }
+        for i in range(4)
+    }
+    results = sherlock("someone", site_data, QueryNotify(), jobs=1, retries=0)
+    assert len(results) == 4
+    assert peak == 1
+
+
+def test_build_and_dependency_cleanup():
+    root = os.path.dirname(sherlock_module.__file__)
+    with open(os.path.join(root, "..", "pyproject.toml"), encoding="utf-8") as file:
+        pyproject = file.read()
+    with open(os.path.join(root, "..", "Dockerfile"), encoding="utf-8") as file:
+        dockerfile = file.read()
+    assert "certifi" not in pyproject
+    assert "stem =" not in pyproject
+    assert 'python = "<3.11"' in pyproject
+    assert "AS build" not in dockerfile
+    assert "SHERLOCK_ENV" not in dockerfile
 
 
 def test_url_host_is_valid():

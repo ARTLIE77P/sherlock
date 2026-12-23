@@ -58,6 +58,7 @@ MAX_RESPONSE_TEXT_BYTES = 64 * 1024
 
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_RETRIES = 2
+DEFAULT_MAX_WORKERS = 20
 RETRY_BACKOFF_BASE = 0.25
 MAX_RETRY_BACKOFF = 5.0
 MAX_RETRY_AFTER = 10.0
@@ -76,6 +77,13 @@ WAF_HIT_MSGS = [
     r'AwsWafIntegration.forceRefreshToken', # 2024-11-11 Cloudfront (AWS)
     r'{return l.onPageView}}),Object.defineProperty(r,"perimeterxIdentifiers",{enumerable:' # 2024-04-09 PerimeterX / Human Security
 ]
+
+
+def normalize_error_types(error_type) -> set[str]:
+    """Normalize a string or array errorType field to a set."""
+    if isinstance(error_type, str):
+        return {error_type}
+    return set(error_type)
 
 
 def parse_retry_after(value) -> float | None:
@@ -195,21 +203,23 @@ def evaluate_query_status(
     error_msg=None,
     error_code=None,
     social_network: str = "",
+    response_url: str | None = None,
+    error_url: str | None = None,
 ) -> tuple[QueryStatus, str | None]:
     """Determine a query status from a completed HTTP response.
 
     Returns (status, context). Context is non-None when the result is
     UNKNOWN or an error needs to be surfaced to the caller.
     """
-    if isinstance(error_type, str):
-        error_type = [error_type]
+    error_types = normalize_error_types(error_type)
     text = response_text or ""
 
     if any(hit_msg in text for hit_msg in WAF_HIT_MSGS):
         return QueryStatus.WAF, None
 
-    if any(errtype not in ("message", "status_code", "response_url") for errtype in error_type):
-        return QueryStatus.UNKNOWN, f"Unknown error type '{error_type}' for {social_network}"
+    supported = {"message", "status_code", "response_url"}
+    if any(errtype not in supported for errtype in error_types):
+        return QueryStatus.UNKNOWN, f"Unknown error type '{sorted(error_types)}' for {social_network}"
 
     # 429 and 5xx are transient/blocked responses, never evidence that a
     # username is unavailable (or claimed).
@@ -219,7 +229,7 @@ def evaluate_query_status(
     query_status = QueryStatus.UNKNOWN
     context = None
 
-    if "message" in error_type:
+    if "message" in error_types:
         error_flag = True
         if error_msg is not None:
             errors = [error_msg] if isinstance(error_msg, str) else error_msg
@@ -235,7 +245,7 @@ def evaluate_query_status(
             query_status = QueryStatus.UNKNOWN
             context = f"HTTP {status_code}" if status_code is not None else "Missing HTTP status"
 
-    if "status_code" in error_type and query_status is not QueryStatus.AVAILABLE:
+    if "status_code" in error_types and query_status is not QueryStatus.AVAILABLE:
         error_codes = error_code
         if isinstance(error_codes, int):
             error_codes = [error_codes]
@@ -256,9 +266,16 @@ def evaluate_query_status(
             query_status = QueryStatus.CLAIMED
             context = None
 
-    if "response_url" in error_type and query_status is not QueryStatus.AVAILABLE:
+    if "response_url" in error_types and query_status is not QueryStatus.AVAILABLE:
         if status_code is not None and 200 <= status_code < 300:
-            query_status = QueryStatus.CLAIMED
+            if (
+                error_url
+                and response_url
+                and str(response_url).rstrip("/") == str(error_url).rstrip("/")
+            ):
+                query_status = QueryStatus.AVAILABLE
+            else:
+                query_status = QueryStatus.CLAIMED
         else:
             query_status = QueryStatus.AVAILABLE
         context = None
@@ -335,7 +352,9 @@ class SherlockFuturesSession(FuturesSession):
         )
 
 
-def get_response(request_future, error_type, social_network):
+def get_response(request_future, error_type=None, social_network=None):
+    # error_type/social_network are retained as optional compatibility parameters.
+    del error_type, social_network
     # Default for Response object if some failure occurs.
     response = None
 
@@ -346,9 +365,6 @@ def get_response(request_future, error_type, social_network):
         if response.status_code:
             # Status code exists in response object
             error_context = None
-    except requests.exceptions.HTTPError as errh:
-        error_context = "HTTP Error"
-        exception_text = str(errh)
     except requests.exceptions.ProxyError as errp:
         error_context = "Proxy Error"
         exception_text = str(errp)
@@ -432,6 +448,7 @@ def sherlock(
     timeout: float = DEFAULT_TIMEOUT,
     retries: int = DEFAULT_RETRIES,
     ordered: bool = False,
+    jobs: int | None = None,
 ) -> dict[str, dict[str, str | QueryResult]]:
     """Run Sherlock Analysis.
 
@@ -451,6 +468,8 @@ def sherlock(
                               Default is 2.
     ordered                -- If True, notify results in the original site order
                               instead of completion order. Default is False.
+    jobs                   -- Maximum number of concurrent site requests.
+                              Default is 20 (or the number of sites if smaller).
 
     Return Value:
     Dictionary containing results from report. Key of dictionary is the name
@@ -472,9 +491,9 @@ def sherlock(
     # Normal requests
     underlying_session = requests.session()
 
-    # Limit number of workers to 20.
-    # This is probably vastly overkill.
-    max_workers = min(20, max(1, len(site_data)))
+    # Limit number of workers unless explicitly overridden with --jobs.
+    worker_limit = DEFAULT_MAX_WORKERS if jobs is None else max(1, int(jobs))
+    max_workers = min(worker_limit, max(1, len(site_data)))
 
     # Create multi-threaded session for all requests.
     session = SherlockFuturesSession(
@@ -548,14 +567,19 @@ def sherlock(
         results_site["url_user"] = url
         request_method = net_info.get("request_method")
         request_payload = net_info.get("request_payload")
-        raw_error_type = net_info["errorType"]
-        error_type = [raw_error_type] if isinstance(raw_error_type, str) else list(raw_error_type)
+        error_types = normalize_error_types(net_info["errorType"])
+        raw_error_url = net_info.get("errorUrl") or net_info.get("response_url")
+        error_url = (
+            interpolate_string(raw_error_url, encoded_username)
+            if isinstance(raw_error_url, str)
+            else None
+        )
 
         if request_method is not None:
             if request_method not in ("GET", "HEAD", "POST", "PUT"):
                 raise RuntimeError(f"Unsupported request_method for {url}")
             method = request_method
-        elif error_type == ["status_code"]:
+        elif error_types == {"status_code"}:
             # In most cases when we are detecting by status code,
             # it is not necessary to get the entire body:  we can
             # detect fine with just the HEAD response.
@@ -572,7 +596,7 @@ def sherlock(
         # Site forwards request to a different URL if username not found.
         # Disallow the redirect so we can capture the http status from the
         # original URL request.
-        allow_redirects = "response_url" not in error_type
+        allow_redirects = "response_url" not in error_types
 
         entry.update(
             {
@@ -582,7 +606,8 @@ def sherlock(
                 "headers": headers,
                 "proxies": {"http": proxy, "https": proxy} if proxy is not None else None,
                 "allow_redirects": allow_redirects,
-                "error_type": error_type,
+                "error_type": error_types,
+                "error_url": error_url,
                 "request_payload": request_payload,
             }
         )
@@ -608,9 +633,7 @@ def sherlock(
         url = entry["url"]
         error_type = entry["error_type"]
 
-        r, error_text, _exception_text = get_response(
-            request_future=future, error_type=error_type, social_network=social_network
-        )
+        r, error_text, _exception_text = get_response(request_future=future)
 
         # Get response time for response of our request.
         try:
@@ -624,9 +647,12 @@ def sherlock(
         except Exception:
             http_status = "?"
 
+        response_truncated = False
         if dump_response:
             try:
-                response_text = r.text.encode(r.encoding or "UTF-8")[:MAX_RESPONSE_TEXT_BYTES]
+                encoded_text = r.text.encode(r.encoding or "UTF-8")
+                response_truncated = len(encoded_text) > MAX_RESPONSE_TEXT_BYTES
+                response_text = encoded_text[:MAX_RESPONSE_TEXT_BYTES]
             except Exception:
                 response_text = ""
         else:
@@ -646,6 +672,8 @@ def sherlock(
                 error_msg=net_info.get("errorMsg"),
                 error_code=net_info.get("errorCode"),
                 social_network=social_network,
+                response_url=getattr(r, "url", None),
+                error_url=entry.get("error_url"),
             )
 
         if dump_response:
@@ -669,7 +697,15 @@ def sherlock(
                 pass
             print(">>>>> BEGIN RESPONSE TEXT")
             try:
-                print(r.text)
+                if isinstance(response_text, bytes):
+                    printed_body = response_text.decode(
+                        r.encoding or "UTF-8", errors="replace"
+                    )
+                else:
+                    printed_body = str(response_text)
+                print(printed_body)
+                if response_truncated:
+                    print("...[truncated]")
             except Exception:
                 pass
             print("<<<<< END RESPONSE TEXT")
@@ -793,6 +829,21 @@ def retries_check(value):
     if int_value < 0:
         raise ArgumentTypeError(
             f"Invalid retries value: {value}. Retries must be a non-negative integer."
+        )
+    return int_value
+
+
+def jobs_check(value):
+    """Check that the jobs argument is a positive integer."""
+    try:
+        int_value = int(value)
+    except (TypeError, ValueError):
+        raise ArgumentTypeError(
+            f"Invalid jobs value: {value}. Jobs must be a positive integer."
+        )
+    if int_value < 1:
+        raise ArgumentTypeError(
+            f"Invalid jobs value: {value}. Jobs must be a positive integer."
         )
     return int_value
 
@@ -1062,6 +1113,15 @@ def main():
         help=f"Number of retries for connection errors, timeouts, 429 and retryable 5xx responses (Default: {DEFAULT_RETRIES})",
     )
     parser.add_argument(
+        "--jobs",
+        action="store",
+        metavar="JOBS",
+        dest="jobs",
+        type=jobs_check,
+        default=None,
+        help=f"Maximum number of concurrent site requests (Default: {DEFAULT_MAX_WORKERS})",
+    )
+    parser.add_argument(
         "--ordered",
         "--ordered-output",
         action="store_true",
@@ -1329,6 +1389,7 @@ def main():
             timeout=args.timeout,
             retries=args.retries,
             ordered=args.ordered,
+            jobs=args.jobs,
         )
 
         total_queries = sum(

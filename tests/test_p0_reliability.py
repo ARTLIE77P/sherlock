@@ -424,6 +424,7 @@ def test_response_text_truncated_only_with_dump_response(mock_server, capsys):
     stdout = capsys.readouterr().out
 
     assert "BEGIN RESPONSE TEXT" in stdout
+    assert "truncated" in stdout
     assert len(results["MockSite"]["response_text"]) == MAX_RESPONSE_TEXT_BYTES
 
 

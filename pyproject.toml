@@ -44,15 +44,13 @@ repository = "https://github.com/sherlock-project/sherlock"
 
 [tool.poetry.dependencies]
 python = "^3.9"
-certifi = ">=2019.6.16"
 colorama = "^0.4.1"
 PySocks = "^1.7.0"
 requests = "^2.22.0"
 requests-futures = "^1.0.0"
-stem = "^1.8.0"
 pandas = "^2.2.1"
 openpyxl = "^3.0.10"
-tomli = "^2.2.1"
+tomli = { version = "^2.2.1", python = "<3.11" }
 
 [tool.poetry.group.dev.dependencies]
 jsonschema = "^4.0.0"
