@@ -110,7 +110,7 @@ class QueryNotifyPrint(QueryNotify):
     Query notify class that prints results.
     """
 
-    def __init__(self, result=None, verbose=False, print_all=False, print_found=False, browse=False):
+    def __init__(self, result=None, verbose=False, print_all=False, print_found=True, browse=False):
         """Create Query Notify Print Object.
 
         Contains information about a specific method of notifying the results

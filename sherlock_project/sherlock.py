@@ -23,7 +23,12 @@ import os
 import re
 import signal
 import time
-from argparse import ArgumentParser, ArgumentTypeError, RawDescriptionHelpFormatter
+from argparse import (
+    ArgumentParser,
+    ArgumentTypeError,
+    BooleanOptionalAction,
+    RawDescriptionHelpFormatter,
+)
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from json import loads as json_loads
@@ -754,21 +759,21 @@ def report_path(username, extension, output=None, folderoutput=None, prefix=""):
     return filename
 
 
-def _report_rows(results, print_found=False, print_all=False):
+def _report_rows(results, export_all=False):
     """Yield (site, result) pairs included in csv/xlsx exports.
 
-    Export scope is intentionally decoupled from terminal --print-all.
+    Exports default to claimed sites only and are controlled explicitly by
+    --export-all, independent of terminal print flags.
     """
-    del print_all
     for site, result in results.items():
         status = result.get("status")
-        if print_found and (status is None or status.status != QueryStatus.CLAIMED):
+        if not export_all and (status is None or status.status != QueryStatus.CLAIMED):
             continue
         yield site, result
 
 
-def write_txt_report(result_file, username, results, print_found=False, print_all=False):
-    del username, print_found, print_all
+def write_txt_report(result_file, username, results, export_all=False):
+    del username, export_all
     with open(result_file, "w", encoding="utf-8") as file:
         exists_counter = 0
         for website_name in results:
@@ -779,7 +784,7 @@ def write_txt_report(result_file, username, results, print_found=False, print_al
         file.write(f"Total Websites Username Detected On : {exists_counter}\n")
 
 
-def write_csv_report(result_file, username, results, print_found=False, print_all=False):
+def write_csv_report(result_file, username, results, export_all=False):
     with open(result_file, "w", newline="", encoding="utf-8") as csv_report:
         writer = csv.writer(csv_report)
         writer.writerow(
@@ -793,7 +798,7 @@ def write_csv_report(result_file, username, results, print_found=False, print_al
                 "response_time_s",
             ]
         )
-        for site, result in _report_rows(results, print_found, print_all):
+        for site, result in _report_rows(results, export_all):
             response_time_s = result["status"].query_time
             writer.writerow(
                 [
@@ -816,10 +821,10 @@ def excel_hyperlink(url):
     return f'=HYPERLINK("{escaped}")'
 
 
-def write_xlsx_report(result_file, username, results, print_found=False, print_all=False):
+def write_xlsx_report(result_file, username, results, export_all=False):
     import pandas as pd
 
-    rows = list(_report_rows(results, print_found, print_all))
+    rows = list(_report_rows(results, export_all))
     response_times = [result["status"].query_time for _, result in rows]
     dataframe = pd.DataFrame(
         {
@@ -975,10 +980,17 @@ def main():
     )
     parser.add_argument(
         "--print-found",
-        action="store_true",
+        action=BooleanOptionalAction,
         dest="print_found",
+        default=True,
+        help="Output sites where the username was found (also if exported as file). Use --no-print-found to hide them.",
+    )
+    parser.add_argument(
+        "--export-all",
+        action="store_true",
+        dest="export_all",
         default=False,
-        help="Output sites where the username was found (also if exported as file).",
+        help="Include all result statuses in CSV/XLSX exports (Default: only claimed sites).",
     )
     parser.add_argument(
         "--no-color",
@@ -1083,6 +1095,11 @@ def main():
     # Check validity for single username output.
     if args.output is not None and len(args.username) != 1:
         print("You can only use --output with a single username")
+        sys.exit(1)
+
+    # A single --output path cannot represent multiple formats without overwriting.
+    if args.output is not None and sum((args.output_txt, args.csv, args.xlsx)) > 1:
+        print("You can only use --output with a single output format.")
         sys.exit(1)
 
     # Create object with all information about sites we are aware of.
@@ -1201,7 +1218,7 @@ def main():
             parent = os.path.dirname(result_file)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            writer(result_file, username, results, print_found=args.print_found)
+            writer(result_file, username, results, export_all=args.export_all)
 
         print()
     query_notify.finish()

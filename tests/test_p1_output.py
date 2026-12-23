@@ -101,7 +101,7 @@ def test_output_is_honored_by_csv_and_xlsx(monkeypatch, tmp_path):
     with open(csv_path, newline="", encoding="utf-8") as csv_file:
         rows = list(csv.reader(csv_file))
     assert rows[0][0] == "username"
-    assert {row[1] for row in rows[1:]} == {"ClaimedSite", "AvailableSite"}
+    assert {row[1] for row in rows[1:]} == {"ClaimedSite"}
     assert not (tmp_path / "blue.csv").exists()
 
     _run_main(monkeypatch, tmp_path, ["--xlsx", "--output", "custom.xlsx", "blue"])
@@ -122,39 +122,120 @@ def test_folderoutput_is_honored_by_all_formats(monkeypatch, tmp_path):
         assert not (tmp_path / f"blue.{extension}").exists()
 
 
-def test_export_scope_is_decoupled_from_print_all(monkeypatch, tmp_path):
+def _read_csv_sites(path):
+    with open(path, newline="", encoding="utf-8") as csv_file:
+        rows = list(csv.reader(csv_file))
+    return {row[1] for row in rows[1:]}
+
+
+def test_export_scope_controlled_only_by_export_all(monkeypatch, tmp_path):
     _run_main(
         monkeypatch,
         tmp_path,
         ["--csv", "--output", "default.csv", "blue"],
     )
-    with open(tmp_path / "default.csv", newline="", encoding="utf-8") as csv_file:
-        default_rows = list(csv.reader(csv_file))
-    assert {row[1] for row in default_rows[1:]} == {"ClaimedSite", "AvailableSite"}
+    assert _read_csv_sites(tmp_path / "default.csv") == {"ClaimedSite"}
 
     _run_main(
         monkeypatch,
         tmp_path,
-        ["--csv", "--print-all", "--output", "all.csv", "blue"],
+        ["--csv", "--print-all", "--output", "print_all.csv", "blue"],
     )
-    with open(tmp_path / "all.csv", newline="", encoding="utf-8") as csv_file:
-        all_rows = list(csv.reader(csv_file))
-    assert {row[1] for row in all_rows[1:]} == {"ClaimedSite", "AvailableSite"}
+    assert _read_csv_sites(tmp_path / "print_all.csv") == {"ClaimedSite"}
 
     _run_main(
         monkeypatch,
         tmp_path,
-        ["--csv", "--print-found", "--print-all", "--output", "found.csv", "blue"],
+        ["--csv", "--no-print-found", "--output", "no_found.csv", "blue"],
     )
-    with open(tmp_path / "found.csv", newline="", encoding="utf-8") as csv_file:
-        found_rows = list(csv.reader(csv_file))
-    assert {row[1] for row in found_rows[1:]} == {"ClaimedSite"}
+    assert _read_csv_sites(tmp_path / "no_found.csv") == {"ClaimedSite"}
+
+    _run_main(
+        monkeypatch,
+        tmp_path,
+        ["--csv", "--export-all", "--output", "export_all.csv", "blue"],
+    )
+    assert _read_csv_sites(tmp_path / "export_all.csv") == {
+        "ClaimedSite",
+        "AvailableSite",
+    }
+
+    _run_main(
+        monkeypatch,
+        tmp_path,
+        [
+            "--csv",
+            "--export-all",
+            "--no-print-found",
+            "--output",
+            "export_all_hidden.csv",
+            "blue",
+        ],
+    )
+    assert _read_csv_sites(tmp_path / "export_all_hidden.csv") == {
+        "ClaimedSite",
+        "AvailableSite",
+    }
+
+
+def test_xlsx_export_scope_respects_export_all(monkeypatch, tmp_path):
+    _run_main(monkeypatch, tmp_path, ["--xlsx", "--output", "default.xlsx", "blue"])
+    workbook = load_workbook(tmp_path / "default.xlsx")
+    default_sheet = workbook.active
+    assert default_sheet.max_row == 2
+    assert default_sheet.cell(row=2, column=2).value == "ClaimedSite"
+
+    _run_main(
+        monkeypatch,
+        tmp_path,
+        ["--xlsx", "--export-all", "--output", "all.xlsx", "blue"],
+    )
+    workbook = load_workbook(tmp_path / "all.xlsx")
+    all_sheet = workbook.active
+    assert all_sheet.max_row == 3
+    assert {
+        all_sheet.cell(row=2, column=2).value,
+        all_sheet.cell(row=3, column=2).value,
+    } == {"ClaimedSite", "AvailableSite"}
+
+
+def test_default_invocation_prints_claimed_line(monkeypatch, tmp_path, capsys):
+    results = _sample_results()
+
+    def fake_sherlock(username, site_data, query_notify, **kwargs):
+        query_notify.start(username)
+        query_notify.update(results["ClaimedSite"]["status"])
+        return results
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sherlock_module, "sherlock", fake_sherlock)
+    monkeypatch.setattr(sherlock_module.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "sherlock",
+            "--local",
+            "--no-version-check",
+            "--no-color",
+            "--site",
+            "GitHub",
+            "blue",
+        ],
+    )
+    sherlock_module.main()
+    output = capsys.readouterr().out
+    assert "ClaimedSite" in output
+    assert "https://example.com/tester" in output
 
 
 def test_print_found_controls_terminal_found_output(capsys):
     claimed = QueryResult(
         "tester", "ClaimedSite", "https://example.com/tester", QueryStatus.CLAIMED
     )
+
+    QueryNotifyPrint().update(claimed)
+    assert "ClaimedSite" in capsys.readouterr().out
 
     QueryNotifyPrint(print_found=False, print_all=False).update(claimed)
     assert "ClaimedSite" not in capsys.readouterr().out
@@ -164,6 +245,22 @@ def test_print_found_controls_terminal_found_output(capsys):
 
     QueryNotifyPrint(print_found=False, print_all=True).update(claimed)
     assert "ClaimedSite" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--txt", "--csv"],
+        ["--csv", "--xlsx"],
+        ["--txt", "--csv", "--xlsx"],
+    ],
+)
+def test_output_rejects_multiple_formats(monkeypatch, tmp_path, capsys, flags):
+    with pytest.raises(SystemExit) as exc:
+        _run_main(monkeypatch, tmp_path, [*flags, "--output", "out", "blue"])
+    assert exc.value.code == 1
+    assert "single output format" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()
 
 
 def test_excel_hyperlink_escapes_quotes_and_handles_empty_url():
@@ -207,7 +304,7 @@ def test_xlsx_report_escapes_formulas_and_handles_none_values(tmp_path):
         },
     }
     report_file = tmp_path / "report.xlsx"
-    write_xlsx_report(str(report_file), "tester", results)
+    write_xlsx_report(str(report_file), "tester", results, export_all=True)
 
     workbook = load_workbook(report_file)
     sheet = workbook.active
